@@ -19,3 +19,19 @@ UP_CHANNEL=''
 # UP_EAP_CA='/userconfig/eap_ca.pem'
 # UP_EAP_TLS12_ONLY='0'
 
+# Optional Transparent Shadowsocks TCP Gateway + MTU=1438 TCPMSS clamping:
+# Password lives separately in /userconfig/ss_pass (chmod 600).
+# SS_ENABLE='1'
+# SS_SERVER='<YOUR_VPS_IP>'
+# SS_SERVER_IP='<YOUR_VPS_IP>'
+# SS_PORT='443'
+# SS_METHOD='chacha20-ietf-poly1305'   # or 'aes-256-gcm'
+# SS_DNS='1.1.1.1'
+#
+# Optional KCPtun-RS (Reed-Solomon 4:2 FEC over UDP) in front of Shadowsocks:
+# KCP_ENABLE='1'
+# KCP_PORT='4000'
+# KCP_DS='4'
+# KCP_PS='2'
+
+

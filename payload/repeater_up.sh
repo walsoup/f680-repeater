@@ -15,7 +15,7 @@ exec > "$LOG" 2>&1
 echo "=== repeater_up start ==="
 date
 
-killall -9 udhcpc eap_ttls 2>/dev/null
+killall -9 udhcpc eap_ttls ss-redir kcptun-client 2>/dev/null
 sleep 1
 iwpriv apcli0 set ApCliEnable=0 2>/dev/null
 
@@ -382,7 +382,7 @@ if [ ! -r /userconfig/udhcpc.script ]; then
     echo "ERROR: /userconfig/udhcpc.script missing"
     exit 1
 fi
-killall -9 udhcpc eap_ttls 2>/dev/null
+killall -9 udhcpc eap_ttls ss-redir kcptun-client 2>/dev/null
 sleep 1
 rm -f /userconfig/lease_ok
 if [ -f /userconfig/last_lease ]; then
@@ -411,7 +411,7 @@ for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
 done
 if [ "$IP_OK" -eq 0 ]; then
     echo "DHCP attempt failed; broadcast fallback"
-    killall -9 udhcpc eap_ttls 2>/dev/null
+    killall -9 udhcpc eap_ttls ss-redir kcptun-client 2>/dev/null
     kill "$DHC_PID" 2>/dev/null
     ip addr flush dev apcli0 2>/dev/null
     rm -f /userconfig/lease_ok
@@ -443,6 +443,137 @@ iptables -I INPUT 2 -i apcli0 -p udp --dport 68 -j ACCEPT
 # 7b. Re-read the fresh lease; DHCP may have replaced the seeded one.
 if [ -f /userconfig/last_lease ]; then
     . /userconfig/last_lease
+fi
+
+# 7c. Fix dead IPv6 fallback stalls on br0 and tune Linux 4.1.25 TCP buffers.
+echo 1 > /proc/sys/net/ipv6/conf/br0/disable_ipv6 2>/dev/null
+ip6tables -D OUTPUT -o br0 -p icmpv6 --icmpv6-type 134 -j DROP 2>/dev/null
+ip6tables -I OUTPUT 1 -o br0 -p icmpv6 --icmpv6-type 134 -j DROP 2>/dev/null
+ip6tables -D FORWARD -i br0 -j REJECT 2>/dev/null
+ip6tables -I FORWARD 1 -i br0 -j REJECT 2>/dev/null
+
+echo 1048576 > /proc/sys/net/core/rmem_max 2>/dev/null
+echo 1048576 > /proc/sys/net/core/wmem_max 2>/dev/null
+echo "4096 65536 262144" > /proc/sys/net/ipv4/tcp_rmem 2>/dev/null
+echo "4096 32768 262144" > /proc/sys/net/ipv4/tcp_wmem 2>/dev/null
+echo 1 > /proc/sys/net/ipv4/tcp_sack 2>/dev/null
+
+# 7d. Optional MTU=1438 TCPMSS clamping & transparent Shadowsocks gateway (RAM).
+if [ "$SS_ENABLE" = "1" ] || [ -n "$UP_MSS" ]; then
+    MSS_VAL="${UP_MSS:-1398}"
+    iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$MSS_VAL" 2>/dev/null
+    iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$MSS_VAL"
+    iptables -t mangle -D OUTPUT -o apcli0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$MSS_VAL" 2>/dev/null
+    iptables -t mangle -A OUTPUT -o apcli0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$MSS_VAL"
+    echo "tcpmss_set=$MSS_VAL"
+fi
+
+KCP_ACTIVE=0
+start_ss_stack() {
+    SS_PASS_VAL=$(cat /userconfig/ss_pass 2>/dev/null)
+    SS_PORT_VAL="${SS_PORT:-443}"
+    SS_METHOD_VAL="${SS_METHOD:-chacha20-ietf-poly1305}"
+    SS_BYPASS_IP="${SS_SERVER_IP:-$SS_SERVER}"
+    SS_DNS_VAL="${SS_DNS:-1.1.1.1}"
+    SS_TARGET_IP="$SS_SERVER"
+    SS_TARGET_PORT="$SS_PORT_VAL"
+    SS_POOL_VAL="0"
+    KCP_ACTIVE=0
+
+    if [ "$KCP_ENABLE" = "1" ]; then
+        echo 0 > /proc/sys/vm/panic_on_oom 2>/dev/null
+        ulimit -n 2048 2>/dev/null || true
+        KCP_BIN=""
+        if [ -x /userconfig/kcptun-client ]; then
+            KCP_BIN=/userconfig/kcptun-client
+        elif [ -f /mnt/usb1_1/kcptun-client ]; then
+            KCP_BIN=/mnt/usb1_1/kcptun-client
+        fi
+        if [ -n "$KCP_BIN" ]; then
+            if [ "$KCP_BIN" = "/userconfig/kcptun-client" ]; then
+                KCP_RUN=/userconfig/kcptun-client
+                rm -f /tmp/kcptun-client
+            else
+                cp "$KCP_BIN" /tmp/kcptun-client
+                chmod 755 /tmp/kcptun-client
+                KCP_RUN=/tmp/kcptun-client
+            fi
+            KCP_PORT_VAL="${KCP_PORT:-4000}"
+            KCP_DS_VAL="${KCP_DS:-4}"
+            KCP_PS_VAL="${KCP_PS:-2}"
+            killall -9 kcptun-client 2>/dev/null
+            (
+                trap '' HUP
+                "$KCP_RUN" -l 127.0.0.1:1443 -r "${SS_BYPASS_IP}:${KCP_PORT_VAL}" \
+                    --conn 1 --smuxver 2 --mode fast2 --mtu 1350 \
+                    --datashard "$KCP_DS_VAL" --parityshard "$KCP_PS_VAL" \
+                    --crypt none --nocomp --keepalive 10 --keepalivetimeout 30 --ackstalltimeout 15 --closewait 30 \
+                    --sndwnd 256 --rcvwnd 512 \
+                    --sockbuf 524288 --smuxbuf 1048576 --streambuf 262144 \
+                    --threads 2 --quiet </dev/null >/dev/null 2>&1 &
+            )
+            for _k in 1 2 3 4 5; do
+                sleep 1
+                if grep -qi '0100007F:05A3' /proc/net/tcp 2>/dev/null; then
+                    KCP_ACTIVE=1
+                    SS_TARGET_IP="127.0.0.1"
+                    SS_TARGET_PORT="1443"
+                    SS_POOL_VAL="0"
+                    KPID=$(ps 2>/dev/null | awk '/kcptun-client/ && !/awk/ {print $1; exit}')
+                    [ -n "$KPID" ] && echo 1000 > "/proc/${KPID}/oom_score_adj" 2>/dev/null
+                    break
+                fi
+            done
+            if [ "$KCP_ACTIVE" != "1" ]; then
+                echo "kcptun-client failed to listen on 127.0.0.1:1443; falling back to direct ss-redir"
+                killall -9 kcptun-client 2>/dev/null
+            fi
+        else
+            echo "KCP_ENABLE=1 but kcptun-client not found; falling back to direct ss-redir"
+        fi
+    fi
+
+    rm -f /tmp/ss-redir
+    killall -9 ss-redir 2>/dev/null
+    (
+        trap '' HUP
+        /userconfig/ss-redir -s "$SS_TARGET_IP" -p "$SS_TARGET_PORT" -b 0.0.0.0 -l 1081 -k "$SS_PASS_VAL" -m "$SS_METHOD_VAL" --pool "$SS_POOL_VAL" --dns-listen 0.0.0.0:5353 --dns-upstream "${SS_DNS_VAL}:53" --no-delay </dev/null >/dev/null 2>&1 &
+    )
+    sleep 1
+}
+
+if [ "$SS_ENABLE" = "1" ] && [ -x /userconfig/ss-redir ] && [ -n "$SS_SERVER" ] && [ -f /userconfig/ss_pass ]; then
+    start_ss_stack
+    iptables -t nat -N SHADOWSOCKS 2>/dev/null || true
+    iptables -t nat -F SHADOWSOCKS
+    iptables -t nat -A SHADOWSOCKS -d "${SS_BYPASS_IP}/32" -j RETURN
+    iptables -t nat -A SHADOWSOCKS -d 0.0.0.0/8 -j RETURN
+    iptables -t nat -A SHADOWSOCKS -d 10.0.0.0/8 -j RETURN
+    iptables -t nat -A SHADOWSOCKS -d 100.64.0.0/10 -j RETURN
+    iptables -t nat -A SHADOWSOCKS -d 127.0.0.0/8 -j RETURN
+    iptables -t nat -A SHADOWSOCKS -d 169.254.0.0/16 -j RETURN
+    iptables -t nat -A SHADOWSOCKS -d 172.16.0.0/12 -j RETURN
+    iptables -t nat -A SHADOWSOCKS -d 192.168.0.0/16 -j RETURN
+    iptables -t nat -A SHADOWSOCKS -d 224.0.0.0/4 -j RETURN
+    iptables -t nat -A SHADOWSOCKS -d 240.0.0.0/4 -j RETURN
+    iptables -t nat -A SHADOWSOCKS -p tcp -j REDIRECT --to-ports 1081
+    iptables -t nat -D PREROUTING -i br0 -p tcp -j SHADOWSOCKS 2>/dev/null
+    iptables -t nat -A PREROUTING -i br0 -p tcp -j SHADOWSOCKS
+    iptables -D FORWARD -i br0 -p udp --dport 443 -j DROP 2>/dev/null
+    iptables -I FORWARD 1 -i br0 -p udp --dport 443 -j DROP
+
+    # Route LAN UDP/53 into ss-redir's caching DNS-over-TCP proxy (:5353).
+    iptables -t nat -F F680_DNS 2>/dev/null
+    iptables -t nat -D PREROUTING -i br0 -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null
+    iptables -t nat -A PREROUTING -i br0 -p udp --dport 53 -j REDIRECT --to-ports 5353
+    echo "ss_redir_started=${SS_TARGET_IP}:${SS_TARGET_PORT} kcp=${KCP_ACTIVE} method=${SS_METHOD_VAL} dns=${SS_DNS_VAL}:5353"
+else
+    killall -9 kcptun-client ss-redir 2>/dev/null
+    iptables -D FORWARD -i br0 -p udp --dport 443 -j DROP 2>/dev/null
+    iptables -t nat -D PREROUTING -i br0 -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null
+    iptables -t nat -D PREROUTING -i br0 -p tcp -j SHADOWSOCKS 2>/dev/null
+    iptables -t nat -F SHADOWSOCKS 2>/dev/null
+    iptables -t nat -X SHADOWSOCKS 2>/dev/null
 fi
 
 # 8. Verify/log.
@@ -493,18 +624,21 @@ fi
     trap - EXIT INT TERM
     f=""
     while :; do
-        sleep 45
+        sleep 20
         ok=1
+        fail_reason=""
 
         if [ "$UP_AUTH" = "wpa2-eap" ]; then
             if ! /userconfig/eap_ttls --verify-kmem 2>/dev/null | grep -q '0x00004001'; then
                 ok=0
+                fail_reason="kmem"
             fi
         fi
 
         if [ "$ok" = "1" ]; then
             if ! ifconfig apcli0 2>/dev/null | grep -q 'inet addr:'; then
                 ok=0
+                fail_reason="no_ip"
             fi
         fi
 
@@ -513,19 +647,69 @@ fi
             [ -n "$GW" ] || GW=$(ip route show dev apcli0 2>/dev/null | awk '/default/ {print $3}')
             [ -n "$GW" ] || GW="$LAST_GATEWAY"
             if [ -n "$GW" ]; then
-                if ! ping -c 1 -W 3 "$GW" >/dev/null 2>&1; then
+                if ! ping -c 3 -T 2 "$GW" >/dev/null 2>&1; then
                     ok=0
+                    fail_reason="ping:$GW"
                 fi
             else
                 ok=0
+                fail_reason="no_gw"
             fi
         fi
 
         if [ "$ok" = "1" ]; then
             f=""
+            # Self-healing daemon check (in place, without tearing down apcli0).
+            if [ "$SS_ENABLE" = "1" ] && [ -x /userconfig/ss-redir ] && [ -n "$SS_SERVER" ] && [ -f /userconfig/ss_pass ]; then
+                NEED_SS_RESTART=0
+                KRSS=0
+                SRSS=0
+                if [ "$KCP_ACTIVE" = "1" ]; then
+                    KPID=$(ps 2>/dev/null | awk '/kcptun-client/ && !/awk/ {print $1; exit}')
+                    if [ -z "$KPID" ]; then
+                        echo "$(date): kcptun-client died; restarting ss stack in place" >> /tmp/f680_watchdog.log
+                        NEED_SS_RESTART=1
+                    else
+                        KRSS=$(awk '/^VmRSS:/ {print $2; exit}' "/proc/${KPID}/status" 2>/dev/null)
+                        [ -n "$KRSS" ] || KRSS=0
+                        if [ "$KRSS" -gt 18000 ]; then
+                            echo "$(date): kcptun-client RSS ${KRSS}KB > 18000KB; restarting ss stack in place" >> /tmp/f680_watchdog.log
+                            NEED_SS_RESTART=1
+                        fi
+                    fi
+                fi
+                if [ "$NEED_SS_RESTART" = "0" ]; then
+                    SPID=$(ps 2>/dev/null | awk '/ss-redir/ && !/awk/ {print $1; exit}')
+                    if [ -z "$SPID" ]; then
+                        echo "$(date): ss-redir died; restarting ss stack in place" >> /tmp/f680_watchdog.log
+                        NEED_SS_RESTART=1
+                    else
+                        SRSS=$(awk '/^VmRSS:/ {print $2; exit}' "/proc/${SPID}/status" 2>/dev/null)
+                        [ -n "$SRSS" ] || SRSS=0
+                        if [ "$SRSS" -gt 12000 ]; then
+                            echo "$(date): ss-redir RSS ${SRSS}KB > 12000KB; restarting ss stack in place" >> /tmp/f680_watchdog.log
+                            NEED_SS_RESTART=1
+                        fi
+                    fi
+                fi
+                if [ "$NEED_SS_RESTART" = "0" ]; then
+                    TOTRSS=$(awk -v a="$KRSS" -v b="$SRSS" 'BEGIN{print a+b}')
+                    MEMAVAIL=$(awk '/^(MemFree|Buffers|Cached):/ {s+=$2} END {print s+0}' /proc/meminfo 2>/dev/null)
+                    if [ -n "$TOTRSS" ] && [ "$TOTRSS" -gt 24000 ]; then
+                        echo "$(date): combined RSS ${TOTRSS}KB (kcp=${KRSS} ss=${SRSS}) > 24000KB; restarting ss stack in place" >> /tmp/f680_watchdog.log
+                        NEED_SS_RESTART=1
+                    elif [ -n "$MEMAVAIL" ] && [ "$MEMAVAIL" -lt 6000 ]; then
+                        echo "$(date): router MemAvail ${MEMAVAIL}KB < 6000KB (kcp=${KRSS} ss=${SRSS}); restarting ss stack in place" >> /tmp/f680_watchdog.log
+                        NEED_SS_RESTART=1
+                    fi
+                fi
+                if [ "$NEED_SS_RESTART" = "1" ]; then
+                    start_ss_stack >> /tmp/f680_watchdog.log 2>&1
+                fi
+            fi
         else
             f="${f}x"
-            echo "$(date): health check failed ($f)" >> /tmp/f680_watchdog.log
+            echo "$(date): health check failed ($f reason=$fail_reason)" >> /tmp/f680_watchdog.log
             if [ "$f" = "xxx" ]; then
                 echo "$(date): 3 consecutive failures; reconnecting via repeater_up.sh" >> /tmp/f680_watchdog.log
                 f=""

@@ -15,6 +15,8 @@ These are the files served to the F680. They are designed to live in
 | `verify_repeater.sh` | Read-only state/NAT/DNS/IRQ check. |
 | `autorun.sh` | Safe non-blocking wrapper: `( sleep 25; repeater_up.sh ) &`. |
 | `upstream.conf.example` | Credentials template. Copy to `/userconfig/upstream.conf`, fill, `chmod 600`. |
+| `ss-redir` | 607 KB static soft-float ARM transparent Shadowsocks AEAD proxy (transparent `REDIRECT` + caching DNS-over-TCP). Opt-in via `--ss`; runs from `/userconfig/` with idle-guard/keepalive/256-conn caps. Source: `src/ss_redir/`. See `docs/SHADOWSOCKS_AND_MTU.md`. |
+| `kcptun-client` | 1.8 MB static soft-float ARM KCPtun-RS client (Reed-Solomon 4:2 FEC over UDP) in front of Shadowsocks. Opt-in via `--kcp`; runs from `/userconfig/` with `--closewait 30`. See `docs/SHADOWSOCKS_AND_MTU.md` §3b and `docs/kcptun-rs-f680-lowmem.patch`. |
 
 ## Important
 

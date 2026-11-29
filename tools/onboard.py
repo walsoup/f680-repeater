@@ -19,6 +19,7 @@ import re
 import secrets
 import socket
 import socketserver
+import subprocess
 import sys
 import threading
 import time
@@ -574,13 +575,43 @@ def find_port(start: int = 8124) -> int:
 # ---------------------------------------------------------------------------
 # Main flow
 # ---------------------------------------------------------------------------
+def detect_router_ip() -> Optional[str]:
+    """Auto-detect the F680 LAN IP by probing default gateway, 192.168.12.1, and 192.168.1.1."""
+    candidates: List[str] = []
+    try:
+        out = subprocess.check_output(["ip", "-4", "route", "show", "default"],
+                                      text=True, stderr=subprocess.DEVNULL, timeout=2)
+        for line in out.splitlines():
+            parts = line.split()
+            if "via" in parts:
+                gw = parts[parts.index("via") + 1]
+                if gw not in candidates:
+                    candidates.append(gw)
+    except Exception:
+        pass
+    for fallback in ("192.168.12.1", "192.168.1.1"):
+        if fallback not in candidates:
+            candidates.append(fallback)
+
+    for cand in candidates:
+        if tcp_ok(cand, 80, timeout=1.5):
+            try:
+                r = urllib.request.urlopen(f"http://{cand}/", timeout=2.0)
+                body = r.read(2048).decode("utf-8", errors="ignore")
+                if "ZTE" in body or "F680" in body or "webFac" in body or "gch" in body:
+                    return cand
+            except Exception:
+                return cand
+    return None
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(
         prog="start-repeater",
         description="ZTE ZXHN F680 standalone repeater / bridge onboarding tool."
     )
-    ap.add_argument("--ip", default="192.168.12.1",
-                    help="router LAN IP (default: 192.168.12.1)")
+    ap.add_argument("--ip", default=None,
+                    help="router LAN IP (auto-detected if omitted: gateway, 192.168.12.1, or 192.168.1.1)")
     ap.add_argument("--serial", default=None,
                     help="GPON serial from the label (ZTEG...); used as a factory/root fallback")
     ap.add_argument("--factory-pass", default=None,
@@ -608,10 +639,37 @@ def main() -> None:
     ap.add_argument("--tls12-only", action="store_true",
                     help="restrict EAP-TTLS strictly to TLS 1.2")
 
+    # Shadowsocks transparent gateway flags (opt-in)
+    ap.add_argument("--ss", "--shadowsocks", dest="ss", action="store_true",
+                    help="enable transparent Shadowsocks TCP gateway (ss-redir + iptables REDIRECT)")
+    ap.add_argument("--ss-server", default=None,
+                    help="Shadowsocks server IP or hostname (optionally host:port; implies --ss)")
+    ap.add_argument("--ss-port", default=None,
+                    help="Shadowsocks server port (default: 443)")
+    ap.add_argument("--ss-method", default=None,
+                    choices=["chacha20-ietf-poly1305", "aes-256-gcm"],
+                    help="Shadowsocks AEAD cipher (default: chacha20-ietf-poly1305)")
+    ap.add_argument("--ss-password", "--ss-pass", dest="ss_password", default=None,
+                    help="Shadowsocks password (optional; securely prompted if omitted)")
+    ap.add_argument("--ss-dns", default="1.1.1.1",
+                    help="DNS forwarder override when Shadowsocks is active (default: 1.1.1.1)")
+    ap.add_argument("--kcp", action="store_true",
+                    help="enable KCPtun-RS (RS 4:2 FEC over UDP) in front of Shadowsocks (implies --ss)")
+    ap.add_argument("--kcp-port", default="4000",
+                    help="KCPtun UDP server port (default: 4000)")
+    ap.add_argument("--kcp-datashard", default="4",
+                    help="KCPtun Reed-Solomon data shards (default: 4)")
+    ap.add_argument("--kcp-parityshard", default="2",
+                    help="KCPtun Reed-Solomon parity shards (default: 2)")
+
     args = ap.parse_args()
 
     if args.eap_identity:
         args.enterprise = True
+    if args.kcp:
+        args.ss = True
+    if any([args.ss_server, args.ss_port, args.ss_method, args.ss_password]):
+        args.ss = True
 
     diag = DiagnosticCollector("init", "Onboarding started")
 
@@ -638,19 +696,23 @@ def main() -> None:
         sys.exit(1)
 
     ip = args.ip
-    if not tcp_ok(ip, 80):
+    if ip is None:
+        print("[*] Auto-detecting F680 router IP ...")
+        ip = detect_router_ip()
+        if ip is None:
+            diag.stage = "router_reachability"
+            diag.summary = ("Could not auto-detect an F680 router on the default gateway, "
+                            "192.168.12.1, or 192.168.1.1 (port 80 unreachable). Pass --ip explicitly.")
+            diag.print_failure_screen()
+            sys.exit(1)
+        print(f"[+] Detected router at {ip}")
+    elif not tcp_ok(ip, 80):
         diag.stage = "router_reachability"
         diag.summary = f"No web UI found at http://{ip}/ (port 80 unreachable)."
         diag.print_failure_screen()
         sys.exit(1)
 
-    serial = args.serial
-    if serial is None:
-        try:
-            serial = input("Router GPON serial (ZTEG... on label; Enter if unknown): ").strip()
-        except (EOFError, KeyboardInterrupt):
-            serial = ""
-    serial = serial.strip().upper()
+    serial = (args.serial or "").strip().upper()
     if serial:
         diag.add_secret(serial)
 
@@ -688,18 +750,22 @@ def main() -> None:
 
         creds = unlock_factory_telnet(ip, 80, users=DEFAULT_USERS, passwords=passwords, verbose=False)
         if not creds:
-            print("[-] Default factory passwords did not work.")
+            print("[-] Default factory passwords did not work (or FactoryMode is in 2-5 min cooldown).")
             try:
-                factory_pw = getpass.getpass("Factory password (optional; press Enter to skip): ")
+                factory_pw = getpass.getpass("GPON serial (ZTEG...) or factory password (Enter to skip): ").strip()
             except (EOFError, KeyboardInterrupt):
                 factory_pw = ""
             if factory_pw:
                 diag.add_secret(factory_pw)
-                creds = unlock_factory_telnet(ip, 80, users=DEFAULT_USERS, passwords=[factory_pw], verbose=False)
+                fb_pws = [factory_pw]
+                if factory_pw.upper() != factory_pw:
+                    fb_pws.append(factory_pw.upper())
+                creds = unlock_factory_telnet(ip, 80, users=DEFAULT_USERS, passwords=fb_pws, verbose=False)
 
         if not creds:
             diag.stage = "factory_unlock"
-            diag.summary = "FactoryMode telnet unlock failed (timed out, rate-limited, or incorrect password)."
+            diag.summary = ("FactoryMode telnet unlock failed. If you ran multiple attempts recently, "
+                            "wait 2-5 minutes for the router's FactoryMode cooldown and retry once.")
             diag.print_failure_screen()
             sys.exit(1)
 
@@ -745,7 +811,13 @@ def main() -> None:
     df_out = tn.cmd("df -k /userconfig", timeout=10)
     free_kb = parse_df_free_kb(df_out)
     diag.free_kb = free_kb
-    required_kb = 2800 if args.enterprise else 1500
+    required_kb = 1500
+    if args.enterprise:
+        required_kb += 1300
+    if args.ss:
+        required_kb += 700
+    if args.kcp:
+        required_kb += 1400
     if free_kb is not None and free_kb < required_kb:
         diag.stage = "router_preflight"
         diag.summary = f"Insufficient flash memory on /userconfig: {free_kb} KB free (required >= {required_kb} KB)."
@@ -757,6 +829,15 @@ def main() -> None:
     print(f"[+] Preflight passed: mt7615_ap active, {free_kb} KB available on /userconfig.")
 
     if args.restore:
+        chk = tn.cmd("[ -f /userconfig/restore_after_boot.sh ] && [ -f /userconfig/upstream.conf ] && echo __RESTORE_FILES_OK__", timeout=10)
+        if "__RESTORE_FILES_OK__" not in chk:
+            diag.stage = "restore_verification"
+            diag.summary = ("Router /userconfig has not been onboarded yet (or was wiped). "
+                            "Run ./start-repeater.sh without --restore.")
+            diag.recent_logs = chk
+            diag.print_failure_screen()
+            tn.close()
+            sys.exit(1)
         print("[*] Running restore_after_boot.sh ...")
         out = tn.cmd("sh /userconfig/restore_after_boot.sh; echo __RESTORE_RC=$?__; "
                      "cat /userconfig/restore_after_boot.out", timeout=120)
@@ -944,6 +1025,69 @@ def main() -> None:
         )
 
     conf_token = secrets.token_hex(16)
+    ss_password = ""
+    if args.ss:
+        ss_server = (args.ss_server or "").strip()
+        ss_port = (args.ss_port or "").strip()
+        if not ss_server:
+            ss_server = input("Shadowsocks server IP/host (e.g. 198.51.100.10 or host:443): ").strip()
+        if ":" in ss_server and not ss_port:
+            host_part, port_part = ss_server.rsplit(":", 1)
+            if port_part.isdigit():
+                ss_server, ss_port = host_part.strip(), port_part
+        if not ss_port:
+            ss_port_in = input("Shadowsocks server port [443]: ").strip()
+            ss_port = ss_port_in if ss_port_in else "443"
+        if not ss_server:
+            diag.stage = "association"
+            diag.summary = "Shadowsocks server is required with --ss."
+            diag.print_failure_screen()
+            tn.close()
+            sys.exit(1)
+
+        ss_method = args.ss_method
+        if not ss_method:
+            m_in = input("Shadowsocks method [chacha20-ietf-poly1305 / aes-256-gcm] (default chacha20-ietf-poly1305): ").strip()
+            ss_method = m_in if m_in else "chacha20-ietf-poly1305"
+        if ss_method not in ("aes-256-gcm", "chacha20-ietf-poly1305"):
+            diag.stage = "association"
+            diag.summary = f"Unsupported Shadowsocks method '{ss_method}'. Use aes-256-gcm or chacha20-ietf-poly1305."
+            diag.print_failure_screen()
+            tn.close()
+            sys.exit(1)
+
+        ss_password = args.ss_password
+        if ss_password is None:
+            ss_password = getpass.getpass("Shadowsocks password: ")
+        if not ss_password:
+            diag.stage = "association"
+            diag.summary = "Shadowsocks password cannot be empty."
+            diag.print_failure_screen()
+            tn.close()
+            sys.exit(1)
+        diag.add_secret(ss_password)
+
+        try:
+            ss_server_ip = socket.gethostbyname(ss_server)
+        except OSError:
+            ss_server_ip = ss_server
+
+        cfg_content += (
+            f"SS_ENABLE='1'\n"
+            f"SS_SERVER={shq(ss_server)}\n"
+            f"SS_SERVER_IP={shq(ss_server_ip)}\n"
+            f"SS_PORT={shq(ss_port)}\n"
+            f"SS_METHOD={shq(ss_method)}\n"
+            f"SS_DNS={shq(args.ss_dns)}\n"
+        )
+        if args.kcp:
+            cfg_content += (
+                f"KCP_ENABLE='1'\n"
+                f"KCP_PORT={shq(args.kcp_port)}\n"
+                f"KCP_DS={shq(args.kcp_datashard)}\n"
+                f"KCP_PS={shq(args.kcp_parityshard)}\n"
+            )
+
     routes[f"/cfg-{conf_token}.conf"] = cfg_content.encode("utf-8")
     one_shot.add(f"/cfg-{conf_token}.conf")
 
@@ -957,10 +1101,13 @@ def main() -> None:
     print("[*] Layer C: Uploading payload and verifying driver offsets ...")
     base_files = ["kmemtool", "udhcpc", "udhcpc.script", "repeater_up.sh",
                   "restore_after_boot.sh", "verify_repeater.sh"]
+    files = list(base_files)
     if args.enterprise:
-        files = base_files + ["eap_ttls", "f680_rsn_patch.ko"]
-    else:
-        files = base_files
+        files += ["eap_ttls", "f680_rsn_patch.ko"]
+    if args.ss:
+        files += ["ss-redir"]
+    if args.kcp:
+        files += ["kcptun-client"]
 
     def upload_file(remote_path: str, url_token: str, expected_size: int, mode: str = "755") -> bool:
         """Upload data to router via HTTP wget and strictly verify byte size."""
@@ -1050,6 +1197,24 @@ def main() -> None:
         tn.cmd("rm -f /userconfig/eap_pass /userconfig/eap_ca.pem "
                "/userconfig/f680_rsn_patch.ko 2>/dev/null", timeout=10)
 
+    if args.ss:
+        ss_pass_bytes = ss_password.encode("utf-8")
+        ss_pass_token = secrets.token_hex(8)
+        routes[f"/sspass-{ss_pass_token}.bin"] = ss_pass_bytes
+        one_shot.add(f"/sspass-{ss_pass_token}.bin")
+        cmd = (f"wget -q -O /userconfig/ss_pass {base}/sspass-{ss_pass_token}.bin && "
+               f"chmod 600 /userconfig/ss_pass; ls -l /userconfig/ss_pass")
+        out = tn.cmd(cmd, timeout=20)
+        actual_size = parse_ls_size(out, "/userconfig/ss_pass")
+        if actual_size != len(ss_pass_bytes):
+            diag.stage = "upload_verification"
+            diag.summary = "Failed to upload /userconfig/ss_pass."
+            diag.print_failure_screen()
+            tn.close()
+            httpd.shutdown()
+            sys.exit(1)
+        print(f"    ss_pass: verified ({actual_size} bytes)")
+
     # Flush configuration, credentials, and CA certificate to JFFS2 flash
     tn.cmd("sync", timeout=10)
 
@@ -1080,8 +1245,12 @@ def main() -> None:
 
     # In enterprise mode, verify eap_ttls driver structure compatibility before association
     if args.enterprise:
-        # WPAMakeRSNIE+0xf8 (0x90e08) and ApCliMlmeAssocReqAction+0x29c (0x4b91c)
-        # must hold the stock 0x90 or already-patched 0xd0.
+        # Per-site driver .text fingerprint table for mt7615_ap.ko (ZTEGF680606MA)
+        rsn_sites = [
+            ("WPAMakeRSNIE+0xf8", "90e08", ("90", "d0")),
+            ("ApCliMlmeAssocReqAction+0x29c", "4b91c", ("90", "d0")),
+            ("PMF_MakeRsnIeGMgmtCipher+0x5b", "11ca57", ("1a", "ea")),
+        ]
         text_out = tn.cmd("cat /sys/module/mt7615_ap/sections/.text 2>/dev/null", timeout=10)
         text_addr, text_err = parse_kernel_hex_address(text_out)
         if text_addr is None:
@@ -1094,53 +1263,23 @@ def main() -> None:
             httpd.shutdown()
             sys.exit(1)
         text_hex = f"{text_addr:08x}"
-        rsn1_out = tn.cmd(
-            f"/userconfig/kmemtool /dev/kmem {text_hex} 90e08 r", timeout=10)
-        rsn1_val, rsn1_token = parse_cg_readback(rsn1_out)
-        if rsn1_val not in ("90", "d0"):
-            diag.stage = "driver_fingerprint"
-            diag.summary = (
-                f"WPAMakeRSNIE+0xf8 readback at .text+0x90e08 returned "
-                f"'{rsn1_token}' (expected '90' or 'd0'). Unsupported mt7615 "
-                f"driver build.")
-            diag.recent_logs = rsn1_out
-            diag.print_failure_screen()
-            tn.close()
-            httpd.shutdown()
-            sys.exit(1)
-        print(f"[+] WPAMakeRSNIE+0xf8 readback: {rsn1_val} (expected 90 or d0).")
-
-        rsn2_out = tn.cmd(
-            f"/userconfig/kmemtool /dev/kmem {text_hex} 4b91c r", timeout=10)
-        rsn2_val, rsn2_token = parse_cg_readback(rsn2_out)
-        if rsn2_val not in ("90", "d0"):
-            diag.stage = "driver_fingerprint"
-            diag.summary = (
-                f"ApCliMlmeAssocReqAction+0x29c readback at .text+0x4b91c returned "
-                f"'{rsn2_token}' (expected '90' or 'd0'). Unsupported mt7615 "
-                f"driver build.")
-            diag.recent_logs = rsn2_out
-            diag.print_failure_screen()
-            tn.close()
-            httpd.shutdown()
-            sys.exit(1)
-        print(f"[+] ApCliMlmeAssocReqAction+0x29c readback: {rsn2_val} (expected 90 or d0).")
-
-        rsn3_out = tn.cmd(
-            f"/userconfig/kmemtool /dev/kmem {text_hex} 11ca57 r", timeout=10)
-        rsn3_val, rsn3_token = parse_cg_readback(rsn3_out)
-        if rsn3_val not in ("1a", "ea"):
-            diag.stage = "driver_fingerprint"
-            diag.summary = (
-                f"PMF_MakeRsnIeGMgmtCipher+0x5b readback at .text+0x11ca57 returned "
-                f"'{rsn3_token}' (expected '1a' or 'ea'). Unsupported mt7615 "
-                f"driver build.")
-            diag.recent_logs = rsn3_out
-            diag.print_failure_screen()
-            tn.close()
-            httpd.shutdown()
-            sys.exit(1)
-        print(f"[+] PMF_MakeRsnIeGMgmtCipher+0x5b readback: {rsn3_val} (expected 1a or ea).")
+        for site_name, offset_hex, expected_vals in rsn_sites:
+            site_out = tn.cmd(
+                f"/userconfig/kmemtool /dev/kmem {text_hex} {offset_hex} r", timeout=10)
+            site_val, site_token = parse_cg_readback(site_out)
+            if site_val not in expected_vals:
+                exp_str = "' or '".join(expected_vals)
+                diag.stage = "driver_fingerprint"
+                diag.summary = (
+                    f"{site_name} readback at .text+0x{offset_hex} returned "
+                    f"'{site_token}' (expected '{exp_str}'). Unsupported mt7615 "
+                    f"driver build.")
+                diag.recent_logs = site_out
+                diag.print_failure_screen()
+                tn.close()
+                httpd.shutdown()
+                sys.exit(1)
+            print(f"[+] {site_name} readback: {site_val} (expected {' or '.join(expected_vals)}).")
 
         kmem_ver = tn.cmd("/userconfig/eap_ttls --verify-kmem; echo __VERIFY_KMEM_RC=$?__", timeout=15)
         diag.kmem_diag = kmem_ver

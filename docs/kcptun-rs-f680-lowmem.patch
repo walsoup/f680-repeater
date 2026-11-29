@@ -1,0 +1,109 @@
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+index 920d42e..312edb8 100644
+--- a/.cargo/config.toml
++++ b/.cargo/config.toml
+@@ -14,3 +14,7 @@ rustflags = ["--cfg", "aes_armv8", "--cfg", "polyval_armv8"]
+ 
+ [target.x86_64-unknown-linux-gnu]
+ linker = "x86_64-linux-gnu-gcc"
++
++[target.armv7-unknown-linux-musleabi]
++linker = "rust-lld"
++rustflags = ["-C", "link-arg=-s"]
+diff --git a/Cargo.lock b/Cargo.lock
+index e133e8e..5e633fc 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -804,7 +804,6 @@ dependencies = [
+  "knet-rs",
+  "kpprof-rs",
+  "log",
+- "mimalloc",
+  "parking_lot 0.12.5",
+  "serde",
+  "serde_json",
+diff --git a/kcp-rs/src/kcp.rs b/kcp-rs/src/kcp.rs
+index f6bf7c7..872dd34 100644
+--- a/kcp-rs/src/kcp.rs
++++ b/kcp-rs/src/kcp.rs
+@@ -292,7 +292,7 @@ impl KCP {
+             acklist: SmallVec::new(),
+             buffer: BytesMut::with_capacity(MTU),
+             output: Box::new(output),
+-            pool: SegmentPool::new(4096),
++            pool: SegmentPool::new(256),
+             // Pre-allocate ACK segment for flush path (no data buffer needed)
+             ack_seg: Segment::with_capacity(0),
+         }
+diff --git a/kcp-rs/src/segment.rs b/kcp-rs/src/segment.rs
+index 943ffaa..477934f 100644
+--- a/kcp-rs/src/segment.rs
++++ b/kcp-rs/src/segment.rs
+@@ -234,7 +234,7 @@ impl fmt::Debug for Segment {
+ // cover full backing capacity, including known KCP receive tails whose Bytes
+ // payload may still be live. Unknown shared views use the conservative public
+ // release path so a small view cannot hide a much larger allocation.
+-const POOL_MAX_RETAINED_BYTES: usize = 8 * 1024 * 1024;
++const POOL_MAX_RETAINED_BYTES: usize = 512 * 1024;
+ const POOL_MAX_BUFFER_CAPACITY: usize = 16 * 1024;
+ 
+ struct PooledEntry {
+diff --git a/kcptun-client/Cargo.toml b/kcptun-client/Cargo.toml
+index 10403b8..68306a1 100644
+--- a/kcptun-client/Cargo.toml
++++ b/kcptun-client/Cargo.toml
+@@ -17,7 +17,6 @@ log = "0.4"
+ anyhow = "1"
+ parking_lot = "0.12"
+ socket2 = "0.5"
+-mimalloc = { version = "0.1", default-features = false }
+ kpprof-rs = { path = "../kpprof-rs", optional = true, default-features = false }
+ 
+ [features]
+diff --git a/kcptun-client/src/main.rs b/kcptun-client/src/main.rs
+index 614a94d..e24cad7 100644
+--- a/kcptun-client/src/main.rs
++++ b/kcptun-client/src/main.rs
+@@ -9,13 +9,6 @@
+     clippy::explicit_auto_deref
+ )]
+ 
+-#[cfg(not(feature = "pprof"))]
+-use mimalloc::MiMalloc;
+-
+-#[cfg(not(feature = "pprof"))]
+-#[global_allocator]
+-static GLOBAL: MiMalloc = MiMalloc;
+-
+ #[cfg(feature = "pprof")]
+ #[global_allocator]
+ static GLOBAL: kpprof::ProfilingAllocator = kpprof::ProfilingAllocator::new();
+diff --git a/knet-rs/src/lib.rs b/knet-rs/src/lib.rs
+index 8f82f78..cbf28d3 100644
+--- a/knet-rs/src/lib.rs
++++ b/knet-rs/src/lib.rs
+@@ -88,7 +88,7 @@ where
+ 
+ // ─── copy_bidirectional shared state ───────────────────────────────────────────
+ 
+-const BIDI_BUF_SIZE: usize = 65536;
++const BIDI_BUF_SIZE: usize = 8192;
+ 
+ /// Shared state for bidirectional copy — buffers, counters, and EOF flags.
+ struct BidiState {
+diff --git a/smux-rs/src/stream.rs b/smux-rs/src/stream.rs
+index d8fce33..84d9955 100644
+--- a/smux-rs/src/stream.rs
++++ b/smux-rs/src/stream.rs
+@@ -21,9 +21,9 @@ use log::debug;
+ use parking_lot::Mutex;
+ 
+ /// Default buffer size for pooled BytesMut chunks (matching typical SMUX frame payload).
+-const POOL_BUF_SIZE: usize = 16384;
++const POOL_BUF_SIZE: usize = 8192;
+ /// Maximum pooled buffers per stream to avoid unbounded growth.
+-const POOL_MAX_BUFFERS: usize = 8;
++const POOL_MAX_BUFFERS: usize = 1;
+ /// Writer-side bound used when the peer advertises no usable window, i.e. a v1
+ /// stream (v1 has no per-stream window on the wire). Matches Go's
+ /// `initialPeerWindow`.
