@@ -8,15 +8,21 @@ This repo holds the payloads, source code, onboarding scripts, and reverse-engin
 >
 > **Use only on hardware you own.** Read [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) before touching anything persistent. No vendor firmware binaries are distributed in this repo.
 
+![Simulated run: onboard the F680 (connect, pick upstream AP, apply config), then the AP -> F680 -> laptop repeater link.](docs/demo.gif)
+
+*Simulated end to end: guided onboarding, then the live repeater topology. 100% offline — no router touched.*
+
 ## What this does
 
-```text
-upstream Wi-Fi (5 GHz, WPA2-PSK or Open)
-        │
-        │ apcli0
-        ▼
-    ZTE F680 ──[routed NAT]──► 2.4 GHz AP (wlan0) / LAN (br0)
-                               192.168.12.1/24
+```mermaid
+flowchart TD
+  up["Upstream 5 GHz AP<br/>WPA2-PSK or Open"] --> apcli["apcli0<br/>3-address client"]
+  apcli --> flag{"cg_hdswitch_on<br/>mt7615_ap .bss + 0xf1c"}
+  flag -->|"1"| idm["IDM path<br/>frames never reach Linux"]
+  flag -->|"0 via kmemtool"| stack["skb_pull + netif_rx"]
+  clients["wlan0 and br0<br/>192.168.12.1/24"] --> nat["ip_forward + MASQUERADE"]
+  stack --> nat
+  nat --> apcli
 ```
 
 * The 5 GHz radio (`apcli0`) joins an upstream AP as a normal 3-address client and pulls a DHCP lease.
@@ -309,7 +315,7 @@ Because some controllers require 802.11w PMF or reject the stock driver's RSN IE
 
 ## Contributing
 
-Contributions are welcome ! pull requests, bug reports, and reverse-engineering notes are all appreciated.
+Contributions are welcome: pull requests, bug reports, and reverse-engineering notes.
 
 Areas that would especially help:
 
