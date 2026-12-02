@@ -8,7 +8,9 @@ This repo holds the payloads, source code, onboarding scripts, and reverse-engin
 >
 > **Use only on hardware you own.** Read [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) before touching anything persistent. No vendor firmware binaries are distributed in this repo.
 
-![Offline help, parser tests, and payload checksums. No router connection.](docs/demo.gif)
+![Simulated run: onboard the F680 (connect, pick upstream AP, apply config), then the AP -> F680 -> laptop repeater link.](docs/demo.gif)
+
+*Simulated end to end: guided onboarding, then the live repeater topology. 100% offline — no router touched.*
 
 ## What this does
 
