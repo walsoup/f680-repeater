@@ -1,0 +1,23 @@
+#!/bin/sh
+# Prevent Cursor agent from showing up as a contributor.
+# Strips any Co-authored-by trailer pointing at cursoragent@cursor.com
+# (case-insensitive) from the commit message file.
+#
+# Installed to .git/hooks/commit-msg. Tracked copy lives at tools/git-hooks/commit-msg.
+
+MSG_FILE="$1"
+
+if [ -z "$MSG_FILE" ] || [ ! -f "$MSG_FILE" ]; then
+  exit 0
+fi
+
+# GNU sed and BSD sed both support this simple delete; use grep -v for max portability
+# (Git for Windows ships with grep that handles -i).
+TMP_FILE="${MSG_FILE}.tmp.cursor-strip"
+grep -vi "co-authored-by:.*cursoragent@cursor.com" "$MSG_FILE" > "$TMP_FILE" || true
+# grep exits 1 if nothing remains; only replace when it succeeded in writing
+if [ -f "$TMP_FILE" ]; then
+  mv "$TMP_FILE" "$MSG_FILE"
+fi
+
+exit 0
