@@ -3,8 +3,14 @@ setlocal
 cd /d "%~dp0"
 
 set PY=
-where py >nul 2>&1
-if not errorlevel 1 set PY=py -3
+if defined VIRTUAL_ENV (
+    where python >nul 2>&1
+    if not errorlevel 1 set PY=python
+)
+if not defined PY (
+    where py >nul 2>&1
+    if not errorlevel 1 set PY=py -3
+)
 if not defined PY (
     where python >nul 2>&1
     if not errorlevel 1 set PY=python
@@ -25,7 +31,11 @@ if "%1"=="--serve-only" (
 %PY% -c "import requests, Crypto" >nul 2>&1
 if errorlevel 1 (
     echo [*] Installing Python dependencies ^(requests, pycryptodome^) ...
-    %PY% -m pip install --user -r requirements.txt
+    if defined VIRTUAL_ENV (
+        %PY% -m pip install -r requirements.txt
+    ) else (
+        %PY% -m pip install --user -r requirements.txt
+    )
     if errorlevel 1 (
         echo [-] pip install failed. Install manually:
         echo     %PY% -m pip install -r requirements.txt
