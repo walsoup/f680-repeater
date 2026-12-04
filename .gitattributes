@@ -1,0 +1,5 @@
+# Payload bytes are hash-checked and executed verbatim on the router.
+# Never let git rewrite their line endings.
+.gitattributes text eol=lf
+*.sh text eol=lf
+payload/** -text -eol
