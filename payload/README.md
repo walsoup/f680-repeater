@@ -24,14 +24,15 @@ The prebuilt `eap_ttls` is stripped; its embedded Rust panic-location strings
 were rewritten to neutral `/tmp/rust/...` paths so no developer home directory
 is published. Rebuilding it locally may embed your own paths.
 
-No vendor firmware binary is distributed in this repo. The stock firmware
-loads `/lib/libbbx.so` for `pc`; only a patched drop-in (not shipped) could
-hook the rootfs boot path, and there is no userland hook for that on the
-stock rootfs. Do not replace `/lib/libbbx.so` unless you have read
-`docs/BOOT_PERSISTENCE.md` and accept the no-UART risk.
+No vendor firmware binary is distributed in this repo. `autorun.sh` is the
+wrapper content installed as `/etc/rcS.d/S99autorun` on the router; it gives
+automatic boot persistence. It lives in the JFFS2 tail of the rootfs partition
+outside the U-Boot-verified signed image prefix, so do not move or edit it with
+normal rootfs writes. Do not replace `/lib/libbbx.so`; read
+`docs/BOOT_PERSISTENCE.md` first.
 
-The `autorun.sh` wrapper is harmless to install; the stock firmware simply
-never executes it. The safe workflow after a reboot is:
+If the hook is missing or `/userconfig` was reset, the safe fallback after a
+reboot is:
 
 ```sh
 sh /userconfig/restore_after_boot.sh

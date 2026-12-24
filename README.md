@@ -1,6 +1,6 @@
 # F680 Wi-Fi repeater
 
-Turn a ZTE ZXHN F680 (vendor firmware `ZTEGF680606MA`) into a standalone routed NAT Wi-Fi repeater. No Ethernet backhaul, no EasyMesh, no serial console, and no rootfs or raw MTD writes yet. Every runtime file lives in `/userconfig` on JFFS2 `mtd5`.
+Turn a ZTE ZXHN F680 (vendor firmware `ZTEGF680606MA`) into a standalone routed NAT Wi-Fi repeater. No Ethernet backhaul, no EasyMesh, and no serial console. Every runtime file lives in `/userconfig` on JFFS2 `mtd5`; automatic boot persistence uses `/etc/rcS.d/S99autorun` stored in the unverified JFFS2 tail of the rootfs partition (see [`docs/BOOT_PERSISTENCE.md`](docs/BOOT_PERSISTENCE.md)).
 
 This repo holds the payloads, source code, onboarding scripts, and reverse-engineering notes.
 
@@ -171,9 +171,9 @@ curl http://example.com
 
 ## After a reboot
 
-Stock firmware ignores `/userconfig/autorun.sh`. After a reboot, the 2.4 GHz LAN and management come back, while `apcli0` stays down and NAT is gone.
+Automatic boot persistence is active on the tested unit. `/etc/rcS.d/S99autorun` runs during boot and starts `/userconfig/repeater_up.sh` after a short delay. Two controlled cold boots brought `apcli0`, enterprise EAP, DHCP and NAT back with no laptop-side action (`http://example.com/` returned HTTP 200 from a client on the F680 Wi-Fi). The hook lives in the JFFS2 tail outside the U-Boot-verified image prefix, so the dual-bank CRC32/RSA check still passes. See [`docs/BOOT_PERSISTENCE.md`](docs/BOOT_PERSISTENCE.md) for the verified-boot details and install notes.
 
-Bring it back from your laptop:
+If `/userconfig` was reset or the hook is missing, the safe manual fallback is still available:
 
 ```bash
 ./start-repeater.sh --restore
@@ -186,7 +186,7 @@ sh /userconfig/restore_after_boot.sh
 cat /userconfig/restore_after_boot.out
 ```
 
-Automatic boot persistence would require replacing `/lib/libbbx.so` on a read-only rootfs with no UART recovery, so it stays off by default. `autorun.sh` is already in `payload/` for that path, and I have started looking into it. Read [`docs/BOOT_PERSISTENCE.md`](docs/BOOT_PERSISTENCE.md) before trying a `libbbx.so` swap yourself (if you do, consider sharing).
+Do not modify the signed rootfs prefix or replace `/lib/libbbx.so`: U-Boot verifies the active bank (CRC32 + RSA) and falls back to the other firmware bank on mismatch. `autorun.sh` in `payload/` is the wrapper content used for the rcS.d hook.
 
 ## Hardware quirks and limitations
 
@@ -282,11 +282,12 @@ Because some controllers require 802.11w PMF or reject the stock driver's RSN IE
 │   ├── repeater_up.sh         # bring-up (poke, scan, associate, DHCP, NAT)
 │   ├── restore_after_boot.sh  # post-reboot manual recovery
 │   ├── verify_repeater.sh     # read-only state/NAT/DNS check
-│   ├── autorun.sh             # non-blocking wrapper (not auto-run on stock fw)
+│   ├── autorun.sh             # wrapper content installed as /etc/rcS.d/S99autorun
 │   ├── upstream.conf.example
 │   └── README.md              # payload notes
 ├── src/
 │   ├── build_kmemtool.py      # Keystone builder for kmemtool
+│   ├── build_flashblock.py    # Keystone builder for MTD erase/write helper
 │   ├── build_rsn_patch.py     # builder + capstone audit for f680_rsn_patch.ko
 │   ├── udhcpc.rs              # Rust DHCP client source
 │   └── eap_ttls/              # pure-Rust EAP-TTLS crate
@@ -295,6 +296,7 @@ Because some controllers require 802.11w PMF or reject the stock driver's RSN IE
 │   ├── PHASE12_FINDINGS.md    # early RE notes
 │   ├── HOW_IT_WORKS.md
 │   ├── BOOT_PERSISTENCE.md
+│   ├── BOOT_PERSISTENCE_RE.md # U-Boot dual-bank/CRC/RSA + JFFS2 tail deep dive
 │   ├── LIMITATIONS.md
 │   └── EVIDENCE.md
 ├── tools/
@@ -320,7 +322,8 @@ Contributions are welcome: pull requests, bug reports, and reverse-engineering n
 Areas that would especially help:
 
 * **Other firmware builds or F680 hardware revisions:** verifying `.bss` offsets, driver behavior, or factory unlock quirks.
-* **Boot persistence & 2.4 GHz upstream:** findings or safe approaches for automatic startup or 2.4 GHz APCLI support.
+* **2.4 GHz upstream:** findings or safe approaches for 2.4 GHz APCLI support.
+* **Other firmware builds:** testing the verified-tail persistence path on more F680 revisions.
 * **Fixes and docs:** script improvements, Windows/macOS/Linux onboarding fixes, or clearer documentation.
 
 If you open an issue, include the redacted Markdown diagnostic block printed by `start-repeater`. Before submitting an issue or PR, check [`PRIVACY.md`](PRIVACY.md) and make sure no credentials, personal MACs/IPs, or vendor firmware binaries are included.
