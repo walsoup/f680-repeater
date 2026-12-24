@@ -3,10 +3,14 @@
 **Date:** 2026-11-22
 **Status:** The F680 is a **working routed NAT Wi-Fi repeater at runtime**.
 LAN clients get DHCP, DNS, HTTP 200, and 0% packet loss to 8.8.8.8 through
-`apcli0`. **Automatic boot execution is the one remaining blocker**: the safe
-`autorun.sh` is present, but the stock firmware does not load the patched
-`libbbx.so` that would run it. Manual recovery after a reboot is one command and
-is documented in §12–§14.
+`apcli0`. **Update 2026-12-24: automatic boot persistence is solved and
+verified across two cold reboots** via `/etc/rcS.d/S99autorun` stored in the
+unverified JFFS2 tail of the rootfs partition; U-Boot's dual-bank CRC32/RSA
+verification stays intact. See [`BOOT_PERSISTENCE.md`](BOOT_PERSISTENCE.md)
+and the full reverse-engineering notes in
+[`BOOT_PERSISTENCE_RE.md`](BOOT_PERSISTENCE_RE.md).
+§8/§13/§14 below are the original historical findings and remain useful for
+the verified-boot mechanism.
 **Scope:** ZTE ZXHN F680 V6.0 (`ZTEGF680V60`), vendor firmware
 `ZTEGF680606MA`, Linux 4.1.25, mt7615 5 GHz + mt7603e 2.4 GHz.
 **Safety:** No raw MTD/flash writes. The RX fix is a one-byte RAM poke. The

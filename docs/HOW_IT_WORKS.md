@@ -118,7 +118,9 @@ When operating in enterprise mode:
 
 ## Boot
 
-The safe `autorun.sh` wrapper is installed, but the stock firmware does not
-execute it. `pc` maps the stock `/lib/libbbx.so`; only a patched drop-in
-(not distributed in this repo) with a constructor could run the wrapper, and
-nothing loads one. See [`BOOT_PERSISTENCE.md`](BOOT_PERSISTENCE.md).
+Automatic persistence is active: `/etc/rcS.d/S99autorun` runs during `rcS` and
+starts `/userconfig/repeater_up.sh` after 25 s. The hook lives in the JFFS2
+tail of the rootfs partition outside the U-Boot-verified (CRC32 + RSA) image
+prefix. Bank 0 (`ZTEGF680606MA`) stays byte-identical in its signed prefix;
+bank 1 (`ZTEGF680604MA`) is the fallback image. See
+[`BOOT_PERSISTENCE.md`](BOOT_PERSISTENCE.md).
