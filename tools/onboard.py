@@ -433,15 +433,15 @@ def parse_verify_kmem(output: str) -> Tuple[Optional[int], Optional[int], Option
     return t_val, j_val, None
 
 
-def parse_df_free_kb(output: str) -> Optional[int]:
-    """Parse available free 1K-blocks for /userconfig from BusyBox df -k."""
+def parse_df_free_kb(output: str, mount: str = "/userconfig") -> Optional[int]:
+    """Parse available free 1K-blocks for a mount point from BusyBox df -k."""
     for line in output.splitlines():
         line = line.strip()
         if line.startswith("df ") or line.startswith("Filesystem "):
             continue
         parts = line.split()
-        if "/userconfig" in parts:
-            idx = parts.index("/userconfig")
+        if mount in parts:
+            idx = parts.index(mount)
             nums = [int(p) for p in parts[:idx] if p.isdigit()]
             if len(nums) >= 3:
                 return nums[2]  # Available is 3rd numeric column
@@ -620,6 +620,11 @@ def main() -> None:
                     help="unlock + print the router-side 5G scan, do not install")
     ap.add_argument("--restore", action="store_true",
                     help="unlock + run /userconfig/restore_after_boot.sh, then exit")
+    ap.add_argument("--persist", action="store_true",
+                    help="install automatic boot persistence (verified-tail JFFS2 rcS hook + "
+                         "raw restore helper) using two automatic reboots; alone on an "
+                         "already-onboarded router it only installs persistence, combined with "
+                         "onboarding flags it runs after onboarding")
     ap.add_argument("--ssid", default=None, help="non-interactive SSID")
     ap.add_argument("--bssid", default=None, help="non-interactive BSSID")
     ap.add_argument("--channel", default=None, help="non-interactive channel")
@@ -670,6 +675,12 @@ def main() -> None:
         args.ss = True
     if any([args.ss_server, args.ss_port, args.ss_method, args.ss_password]):
         args.ss = True
+
+    if args.persist and (args.scan_only or args.restore):
+        print("[-] --persist cannot be combined with --scan-only or --restore.")
+        sys.exit(2)
+    has_onboarding_flags = bool(args.ssid or args.bssid or args.channel or args.psk
+                                or args.enterprise or args.ss or args.kcp)
 
     diag = DiagnosticCollector("init", "Onboarding started")
 
@@ -827,6 +838,22 @@ def main() -> None:
         sys.exit(1)
 
     print(f"[+] Preflight passed: mt7615_ap active, {free_kb} KB available on /userconfig.")
+
+    if args.persist and not has_onboarding_flags:
+        chk = tn.cmd("[ -f /userconfig/repeater_up.sh ] && [ -f /userconfig/upstream.conf ] && "
+                     "echo __PERSIST_ONBOARDED__", timeout=10)
+        if "__PERSIST_ONBOARDED__" in chk:
+            print("[*] --persist mode: router is already onboarded; skipping Wi-Fi onboarding.")
+            tn.close()
+            try:
+                from persist import PersistAbort, run_persist_flow
+                run_persist_flow(ip, args, diag, serial)
+            except PersistAbort as exc:
+                diag.stage = "persist"
+                diag.summary = str(exc)
+                diag.print_failure_screen()
+                sys.exit(1)
+            return
 
     if args.restore:
         chk = tn.cmd("[ -f /userconfig/restore_after_boot.sh ] && [ -f /userconfig/upstream.conf ] && echo __RESTORE_FILES_OK__", timeout=10)
@@ -1368,9 +1395,22 @@ def main() -> None:
         print(f"[!] Host HTTP test failed: {exc}")
         print("    If this computer is on the F680 Wi-Fi/LAN, check the verify output above.")
         print("    If it is on another network, connect to the F680 and retry the client test.")
-    print()
-    print("[+] Done. The F680 is now operating as a routed NAT repeater.")
-    print("    After a reboot, run: sh /userconfig/restore_after_boot.sh")
+    if args.persist:
+        try:
+            from persist import PersistAbort, run_persist_flow
+            run_persist_flow(ip, args, diag, serial)
+        except PersistAbort as exc:
+            diag.stage = "persist"
+            diag.summary = str(exc)
+            diag.print_failure_screen()
+            sys.exit(1)
+        print()
+        print("[+] Done. The F680 is now operating as a routed NAT repeater with automatic boot persistence.")
+    else:
+        print()
+        print("[+] Done. The F680 is now operating as a routed NAT repeater.")
+        print("    After a reboot, run: sh /userconfig/restore_after_boot.sh")
+        print("    (Or run start-repeater --persist to install automatic boot persistence.)")
 
 
 if __name__ == "__main__":

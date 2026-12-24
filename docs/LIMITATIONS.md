@@ -3,19 +3,20 @@
 These are the real constraints found on the test unit. Read this before
 expecting a perfect zero-touch repeater.
 
-## 1. Boot persistence is not automatic
+## 1. Boot persistence uses the unverified JFFS2 tail
 
-The stock firmware does not execute `/userconfig/autorun.sh`. `pc` loads the
-stock `/lib/libbbx.so`; only a patched same-size drop-in (not distributed in
-this repo) with a constructor could run the wrapper, but there is no userland
-hook to load one before `pc&`.
+Automatic boot works via `/etc/rcS.d/S99autorun` (same wrapper as
+`payload/autorun.sh`), stored in the JFFS2 tail beyond the U-Boot-verified
+image prefix. The signed prefix (`bank+0..0x1500000`; the first `0x14e0000`
+bytes of the rootfs partition) is untouched, so CRC32/RSA verification still
+passes on bank 0 (`ZTEGF680606MA`). Two controlled cold boots verified the
+automatic bring-up.
 
-- Safe path: run `/userconfig/restore_after_boot.sh` after every reboot.
-- Zero-assistance path: replace `/lib/libbbx.so` on the rootfs. This is a
-  read-only jffs2 rootfs write, outside the project’s `/userconfig`-only rule,
-  and there is **no UART recovery**. It is not the default.
-
-See [`BOOT_PERSISTENCE.md`](BOOT_PERSISTENCE.md).
+- Do not edit the verified rootfs prefix: U-Boot then falls back to bank 1
+  (`ZTEGF680604MA`, 2021-04-19), which has no matching repeater hook.
+- Safe manual fallback remains `/userconfig/restore_after_boot.sh`.
+- See [`BOOT_PERSISTENCE.md`](BOOT_PERSISTENCE.md) for the dual-bank details,
+  install procedure and recovery.
 
 ## 2. Broadcast DHCP is blocked on the test upstream
 
@@ -62,7 +63,8 @@ SSIDs, test them. The 2.4 GHz AP (`wlan0`) is untouched.
 This work targets:
 
 - ZTE ZXHN F680 V6.0 (`ZTEGF680V60`)
-- vendor firmware `ZTEGF680606MA`
+- vendor firmware `ZTEGF680606MA` (bank 0; bank 1 is the `ZTEGF680604MA`
+  fallback image)
 - Linux 4.1.25, MediaTek MT7615E + MT7603E
 - soft-float EABI, no VFP/NEON
 
@@ -71,7 +73,9 @@ Re-check `mt7615_ap.ko`/`mt7603e_ap.ko` before reusing the offset.
 
 ## 7. No raw MTD, no `br0` MAC clone, no `cspd` kill
 
-- Never write raw `/dev/mtd*`; no UART recovery.
+- Never write raw `/dev/mtd*` casually; no UART recovery. The persistence
+  install performed one raw eraseblock restore on the **inactive** bank from a
+  verified backup; do not repeat without backups.
 - Never clone `br0`’s MAC to `apcli0`’s MAC; it kills TCP management.
 - Never kill `cspd`.
 - Keep persistent files in `/userconfig` unless you explicitly accept the
