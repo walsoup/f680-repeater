@@ -10,6 +10,7 @@ These are the files served to the F680. They are designed to live in
 | `udhcpc` | 441 KB static soft-float ARM DHCP client (sets `SO_REUSEADDR` + `SO_BINDTODEVICE` before `bind(:68)` so `apcli0` and `apclii0` can run concurrently). Source: `src/udhcpc.rs`. |
 | `eap_ttls` | ~1.1 MB static soft-float ARM WPA2-Enterprise (EAP-TTLS/PAP) authenticator supporting both `mt7615_ap` (`/dev/kmem` PMK injection) and custom `mt7603e_ap` (`--pmk-method iwpriv`). Source: `src/eap_ttls/`. |
 | `f680_rsn_patch.ko` | ~1.9 KB Linux 4.1.25 ARM module: unblocks WPA2-Enterprise RSN IE and PMF BIP cipher at 3 sites in `mt7615_ap.ko` under `stop_machine`. 5 GHz Enterprise only. Source: `src/build_rsn_patch.py`. |
+| `mt7603e_ap.ko` | 1.89 MB Linux 4.1.25 ARM GPL module: source-patched MediaTek MT7603E driver with 2.4 GHz AP-Client (`apclii0`), in-source WPA2-Enterprise (`ApCliPMK`), ZX279128 PCIe/DMA fixes, and `mt7615_ap` compat exports. Bind-mounted in RAM at boot via `pre_cspd.sh`. Reproducible patches: `research/mt7603_24g/patches/`. |
 | `udhcpc.script` | Dual-interface lease applier (`apcli0` -> policy table `101` / `last_lease`, `apclii0` -> policy table `102` / `last_lease_24g`); preserves ECMP multipath default route in `UP_BAND=both`. |
 | `repeater_up.sh` | Dual-band bring-up (`UP_BAND=5g|2.4g|auto|both`): wait, SMP IRQ balancing, `cg` poke, enterprise RSN patch + EAP, 5G/2.4G scan & associate, concurrent DHCP, NAT, ECMP multipath + failover watchdog, and dead-man-switch re-arm. |
 | `pre_cspd.sh` | Boot-time pre-`cspd` hook: validates `/userconfig/mt7603e_ap.ko` (against `/userconfig/mt7603e_ap.size` or `>= 1,000,000` B) and bind-mounts it over `/kmodule/mt7603e_ap.ko` in RAM before `cspd` runs `insmod`. |
@@ -22,11 +23,11 @@ These are the files served to the F680. They are designed to live in
 
 ## Important
 
-The prebuilt `eap_ttls` is stripped; its embedded Rust panic-location strings
-were rewritten to neutral `/tmp/rust/...` paths so no developer home directory
-is published. Rebuilding it locally may embed your own paths.
+The prebuilt `eap_ttls` and `mt7603e_ap.ko` are stripped / scrubbed of
+developer home-directory strings (`/tmp/...`) so no local machine paths are
+published. Rebuilding them locally may embed your own paths.
 
-No vendor firmware binary is distributed in this repo. `autorun.sh` is the
+No proprietary ZTE firmware binary is distributed in this repo. `autorun.sh` is the
 wrapper content installed as `/etc/rcS.d/S99autorun` on the router; it gives
 automatic boot persistence. It lives in the JFFS2 tail of the rootfs partition
 outside the U-Boot-verified signed image prefix, so do not move or edit it with

@@ -985,9 +985,149 @@ def main() -> None:
         tn.close()
         return
 
+    # Foolproof one-command 2.4 GHz APCLI driver activation on fresh routers:
+    # If apclii0 isn't live yet and bundled payload/mt7603e_ap.ko (or --driver-ko)
+    # is available, offer/run automatic staging + safe dead-man-switch reboot,
+    # then seamlessly continue into the dual-band scan & setup!
+    if not have_24g_apcli and not args.scan_only and args.band != "5g":
+        drv_candidate = Path(args.driver_ko).expanduser().resolve() if args.driver_ko else (PAYLOAD / "mt7603e_ap.ko")
+        if drv_candidate.is_file():
+            want_unlock = args.band in ("2.4g", "auto", "both") or bool(args.driver_ko)
+            if not want_unlock:
+                print()
+                print("[*] 2.4 GHz AP-Client & Dual-Uplink driver is not active on this router yet.")
+                try:
+                    ans = input("    Enable 2.4 GHz + Dual-Uplink support now (one-time safe reboot)? [Y/n]: ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    ans = "n"
+                want_unlock = ans in ("", "y", "yes")
+
+            if want_unlock:
+                if free_kb is not None and free_kb < (len(drv_candidate.read_bytes()) // 1024 + 512):
+                    diag.stage = "router_preflight"
+                    diag.summary = f"Not enough space on /userconfig ({free_kb} KB free) to stage mt7603e_ap.ko."
+                    diag.print_failure_screen()
+                    tn.close()
+                    sys.exit(1)
+
+                try:
+                    confirm_reboot = input("Router will reboot now, continue? [Y/n]: ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    confirm_reboot = "n"
+
+                if confirm_reboot not in ("", "y", "yes"):
+                    if args.band in ("2.4g", "both"):
+                        print("[-] Reboot declined; cannot activate 2.4 GHz apclii0 without rebooting.")
+                        tn.close()
+                        sys.exit(1)
+                    print("[*] Skipping 2.4 GHz activation; continuing with 5 GHz only.")
+                else:
+                    print("[*] Staging custom 2.4 GHz driver (mt7603e_ap.ko) + pre_cspd.sh ...")
+                    drv_bytes = drv_candidate.read_bytes()
+                    pre_bytes = (PAYLOAD / "pre_cspd.sh").read_bytes()
+                    stage_port = find_port(8124)
+                    stage_routes: Dict[str, bytes] = {}
+                    stage_one_shot: Set[str] = set()
+                    stage_httpd = start_server(stage_port, stage_routes, stage_one_shot)
+                    try:
+                        stage_host = local_ip(ip)
+                        stage_base = f"http://{stage_host}:{stage_port}"
+                        # Upload pre_cspd.sh
+                        pre_tok = secrets.token_hex(8)
+                        stage_routes[f"/pre-{pre_tok}.sh"] = pre_bytes
+                        stage_one_shot.add(f"/pre-{pre_tok}.sh")
+                        out = tn.cmd(
+                            f"wget -q -O /userconfig/pre_cspd.sh.new {stage_base}/pre-{pre_tok}.sh && "
+                            f"chmod 755 /userconfig/pre_cspd.sh.new && "
+                            f"mv -f /userconfig/pre_cspd.sh.new /userconfig/pre_cspd.sh; ls -l /userconfig/pre_cspd.sh",
+                            timeout=30,
+                        )
+                        if parse_ls_size(out, "/userconfig/pre_cspd.sh") != len(pre_bytes):
+                            raise RuntimeError("Failed to upload /userconfig/pre_cspd.sh")
+                        # Upload mt7603e_ap.ko (skip if exact size already staged)
+                        ko_ls = tn.cmd("ls -l /userconfig/mt7603e_ap.ko 2>/dev/null", timeout=10)
+                        if parse_ls_size(ko_ls, "/userconfig/mt7603e_ap.ko") != len(drv_bytes):
+                            ko_tok = secrets.token_hex(8)
+                            stage_routes[f"/ko-{ko_tok}.ko"] = drv_bytes
+                            stage_one_shot.add(f"/ko-{ko_tok}.ko")
+                            out = tn.cmd(
+                                f"wget -q -O /userconfig/mt7603e_ap.ko.new {stage_base}/ko-{ko_tok}.ko && "
+                                f"chmod 644 /userconfig/mt7603e_ap.ko.new && "
+                                f"mv -f /userconfig/mt7603e_ap.ko.new /userconfig/mt7603e_ap.ko; ls -l /userconfig/mt7603e_ap.ko",
+                                timeout=60,
+                            )
+                            if parse_ls_size(out, "/userconfig/mt7603e_ap.ko") != len(drv_bytes):
+                                raise RuntimeError("Failed to upload /userconfig/mt7603e_ap.ko")
+                        print(f"[+] Staged mt7603e_ap.ko ({len(drv_bytes)} bytes) and pre_cspd.sh.")
+                        tn.cmd(
+                            f"echo {len(drv_bytes)} > /userconfig/mt7603e_ap.size; "
+                            f"echo 1 > /userconfig/mt7603_persist; "
+                            f"echo 1 > /userconfig/try_mt7603; sync",
+                            timeout=15,
+                        )
+                    except Exception as exc:
+                        stage_httpd.shutdown()
+                        diag.stage = "driver_stage"
+                        diag.summary = f"Failed staging 2.4 GHz driver: {exc}"
+                        diag.print_failure_screen()
+                        tn.close()
+                        sys.exit(1)
+                    finally:
+                        stage_httpd.shutdown()
+
+                    hook_chk = tn.cmd(
+                        "grep -q 'try_mt7603' /etc/rcS.d/S99autorun 2>/dev/null && echo __HOOK_READY__",
+                        timeout=10,
+                    )
+                    from persist import (
+                        BANK0_BASE,
+                        BANK0_VERSION,
+                        PersistAbort,
+                        persist_connect_shell,
+                        persist_reboot_and_connect,
+                        run_persist_flow,
+                    )
+                    try:
+                        if "__HOOK_READY__" in hook_chk:
+                            print("[*] Boot hook already present; rebooting to load custom mt7603e_ap.ko ...")
+                            tn = persist_reboot_and_connect(
+                                tn, ip, args, serial, diag, creds_cache_file,
+                                expect_index=0, expect_base=BANK0_BASE, expect_version=BANK0_VERSION,
+                                label="2.4 GHz APCLI driver activation",
+                            )
+                        else:
+                            print("[*] Installing safe dead-man-switch boot hook and rebooting ...")
+                            tn.close()
+                            tn = None
+                            run_persist_flow(ip, args, diag, serial, require_onboarded=False)
+                            tn = persist_connect_shell(
+                                ip, args, serial, diag, creds_cache_file,
+                                allow_prompt=True, use_cache=True,
+                            )
+                    except PersistAbort as exc:
+                        diag.stage = "driver_activation"
+                        diag.summary = str(exc)
+                        diag.print_failure_screen()
+                        if tn is not None:
+                            tn.close()
+                        sys.exit(1)
+
+                    apclii_out = tn.cmd("[ -e /sys/class/net/apclii0 ] && echo __APCLII0_OK__", timeout=10)
+                    have_24g_apcli = "__APCLII0_OK__" in apclii_out
+                    if have_24g_apcli:
+                        print("[+] 2.4 GHz AP-Client (apclii0) is now live alongside 5 GHz (apcli0)!")
+                    else:
+                        print("[!] Router rebooted, but apclii0 did not appear (fell back to stock driver).")
+                        if args.band == "2.4g":
+                            diag.stage = "driver_activation"
+                            diag.summary = "apclii0 was not present after reboot; check /userconfig/mt7603_hook.log."
+                            diag.print_failure_screen()
+                            tn.close()
+                            sys.exit(1)
+
     # Dual-band scan (default when --band is omitted, or filtered by --band 5g / 2.4g)
     scan_5g = (args.band in (None, "5g", "auto", "both")) and have_5g_drv
-    scan_24g = (args.band in (None, "2.4g", "auto", "both"))
+    scan_24g = (args.band in (None, "2.4g", "auto", "both")) and have_24g_apcli
 
     rows = []
     if scan_5g:

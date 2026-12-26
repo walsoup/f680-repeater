@@ -12,13 +12,15 @@ We built a drop-in, source-patched **`mt7603e_ap.ko`** from MediaTek's MT7603E L
 
 ## Usage Modes (`--band`)
 
-### 1. Interactive Dual-Band Scan (Default)
-Run without `--band` to scan **both** 5 GHz and 2.4 GHz and pick either 1 network (single-band) or 2 networks like `1,4` (simultaneous dual-uplink):
+### 1. Foolproof One-Command Setup (Default)
+Just run `./start-repeater.sh` (or `start-repeater.bat` on Windows) with no extra setup:
 
 ```bash
-./start-repeater.sh --ip <ROUTER_IP>
-./start-repeater.sh --ip <ROUTER_IP> --enterprise
+./start-repeater.sh              # or add --enterprise for WPA2-Enterprise
 ```
+
+- On a fresh router (where `apclii0` isn't active yet), `start-repeater` automatically offers to enable 2.4 GHz + Dual-Uplink using the bundled `payload/mt7603e_ap.ko`, installs the safe dead-man-switch boot hook, asks **`Router will reboot now, continue? [Y/n]`**, waits for the router to come back online, and drops you straight into the unified 5 GHz + 2.4 GHz Wi-Fi picker.
+- Pick **1** network (e.g. `2`) for single-band, or **2** networks (e.g. `1,4`) for simultaneous dual-uplink!
 
 ### 2. Single-Band Selection (`5g`, `2.4g`, or `auto`)
 ```bash
@@ -89,12 +91,12 @@ We **never** overwrite `/kmodule/mt7603e_ap.ko` in flash. Instead, the 278-byte 
 
 ---
 
-## Rebuilding `mt7603e_ap.ko` From Source
+## Rebuilding `mt7603e_ap.ko` From Source (Optional / Advanced)
 
-Vendor firmware blobs are not committed to this repository. All source patches are reproducible from clean upstream trees:
+A prebuilt, scrubbed `payload/mt7603e_ap.ko` (compiled from open-source GPL MediaTek C driver + our patches) is already bundled so normal users never need to build anything. To audit or rebuild it yourself from clean upstream trees:
 
 1. **Upstream sources:**
-   - Linux `4.1.25` kernel headers (`linux-4.1.25.tar.xz` + router `/proc/config.gz`).
+   - Linux `4.1.25` kernel headers (`linux-4.1.25.tar.xz` + [`research/mt7603_24g/refs/kernel_config_4.1.25`](../research/mt7603_24g/refs/kernel_config_4.1.25)).
    - MediaTek `MT7603e_LinuxAP_V4.1.2.0` (`mt7603_wifi`).
    - Android NDK Clang 19 + `ld.lld` (`armv7-linux-gnueabi`, `-mfloat-abi=soft`).
 2. **Apply patches:**
@@ -105,7 +107,7 @@ Vendor firmware blobs are not committed to this repository. All source patches a
    ```bash
    python research/mt7603_24g/scripts/build_driver.py 8
    ```
-4. **Stage via onboarding:**
+4. **Test your custom build directly:**
    ```bash
-   ./start-repeater.sh --ip <ROUTER_IP> --band 2.4g --driver-ko /path/to/mt7603e_ap.ko --persist
+   ./start-repeater.sh --ip <ROUTER_IP> --band 2.4g --driver-ko /path/to/mt7603e_ap.ko
    ```

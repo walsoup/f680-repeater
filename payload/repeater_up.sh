@@ -1191,9 +1191,30 @@ fi
             f="${f}x"
             echo "$(date): health check failed ($f reason=$fail_reason)" >> /tmp/f680_watchdog.log
             if [ "$f" = "xxx" ]; then
-                echo "$(date): 3 consecutive failures; reconnecting via repeater_up.sh" >> /tmp/f680_watchdog.log
                 f=""
-                sh /userconfig/repeater_up.sh
+                # In dual-uplink mode, if one radio is still healthy, reconnect ONLY
+                # the dropped radio so traffic on the surviving band is not interrupted.
+                if [ "$UP_BAND" = "both" ] && [ "$ok5" = "1" ] && [ "$ok24" = "0" ]; then
+                    echo "$(date): 2.4G failed while 5G healthy; reconnecting apclii0 only" >> /tmp/f680_watchdog.log
+                    if bring_up_24g >> /tmp/f680_watchdog.log 2>&1; then
+                        GW24=$(awk -F'"' '/^LAST_GATEWAY=/{print $2; exit}' /userconfig/last_lease_24g 2>/dev/null)
+                        IP24=$(awk -F'"' '/^LAST_IP=/{print $2; exit}' /userconfig/last_lease_24g 2>/dev/null)
+                        setup_nat_iface apclii0
+                        apply_dual_mangle
+                    fi
+                elif [ "$UP_BAND" = "both" ] && [ "$ok24" = "1" ] && [ "$ok5" = "0" ]; then
+                    echo "$(date): 5G failed while 2.4G healthy; reconnecting apcli0 only" >> /tmp/f680_watchdog.log
+                    if bring_up_5g >> /tmp/f680_watchdog.log 2>&1; then
+                        GW5=$(awk -F'"' '/^LAST_GATEWAY=/{print $2; exit}' /userconfig/last_lease 2>/dev/null)
+                        IP5=$(awk -F'"' '/^LAST_IP=/{print $2; exit}' /userconfig/last_lease 2>/dev/null)
+                        setup_nat_iface apcli0
+                        ip route replace default via "$GW5" dev apcli0 2>/dev/null
+                        apply_dual_mangle
+                    fi
+                else
+                    echo "$(date): 3 consecutive failures; reconnecting via repeater_up.sh" >> /tmp/f680_watchdog.log
+                    sh /userconfig/repeater_up.sh
+                fi
             fi
         fi
 
