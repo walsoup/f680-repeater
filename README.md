@@ -1,16 +1,16 @@
 # F680 Wi-Fi repeater
 
-Turn a stock ZTE ZXHN F680 (firmware `ZTEGF680606MA`) into a standalone routed NAT Wi-Fi repeater. Its 5 GHz radio joins an upstream Wi-Fi network as a client, and its 2.4 GHz AP and Ethernet ports share that connection with local devices. No Ethernet backhaul, no EasyMesh, and no serial console.
+Turn a stock ZTE ZXHN F680 (firmware `ZTEGF680606MA`) into a standalone routed NAT Wi-Fi repeater — on **5 GHz** (`apcli0`), **2.4 GHz** (`apclii0` via bundled GPL-source `mt7603e_ap.ko`), **automatic band fallback**, or **simultaneous dual-uplink** (5 GHz + 2.4 GHz deterministic policy routing + failover). No Ethernet backhaul, no EasyMesh, and no serial console.
 
 > **Tested on:** ZTE ZXHN F680 V6.0 (`ZTEGF680V60`), firmware `ZTEGF680606MA`, Linux 4.1.25 (MT7615E + MT7603E).
-> Use only on hardware you own. No vendor firmware binaries are distributed here. Read [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) before touching anything persistent.
+> Use only on hardware you own. No proprietary ZTE firmware binaries are distributed here (`payload/mt7603e_ap.ko` is built from open-source GPL MediaTek C driver + patches in `research/mt7603_24g/patches/`). Read [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) before touching anything persistent.
 
 ![Simulated run: onboard the F680 (connect, pick upstream AP, apply config), then the AP to F680 to laptop repeater link.](docs/demo.gif)
 
 ## Requirements
 
 - A ZTE F680 on firmware `ZTEGF680606MA` (other builds need their `mt7615_ap` `.bss` offset verified first).
-- An upstream **5 GHz** Wi-Fi network (WPA2-PSK, Open, or WPA2-Enterprise). A 2.4 GHz upstream will not work because stock `mt7603e_ap.ko` has no client (`apcli`) support.
+- An upstream **5 GHz** and/or **2.4 GHz** Wi-Fi network (WPA2-PSK, Open, or WPA2-Enterprise EAP-TTLS/PAP). Everything needed for both 5 GHz and 2.4 GHz is bundled — `./start-repeater.sh` activates the 2.4 GHz driver automatically with one guided reboot (dead-man-switch protected).
 - A laptop with Python 3 connected to the F680 over 2.4 GHz Wi-Fi or a LAN port.
 - **Non-overlapping subnets:** the F680's LAN subnet cannot match your upstream network. If your main Wi-Fi uses `192.168.1.0/24`, move the F680 to another subnet (like `192.168.12.1`) first.
 
@@ -45,12 +45,36 @@ Turn a stock ZTE ZXHN F680 (firmware `ZTEGF680606MA`) into a standalone routed N
 
    (`--ip` defaults to `192.168.12.1` if omitted.)
 
-4. Follow the prompts: press Enter at the GPON serial prompt to try known ZTE factory keys first (or enter the `ZTEG...` serial from the bottom sticker as a fallback), pick your 5 GHz SSID from the scan list, and enter its password.
-5. Once the script finishes and passes its HTTP check, connect any client to the F680's 2.4 GHz Wi-Fi or LAN ports.
+4. Follow the prompts:
+   - On a fresh router, `./start-repeater.sh` offers to activate **2.4 GHz + Dual-Uplink** automatically (stages the bundled `mt7603e_ap.ko`, installs the safe dead-man-switch boot hook, asks `"Router will reboot now, continue? [Y/n]"`, and resumes right into the Wi-Fi scan). Answer `n` to stay instant 5 GHz-only with zero reboot.
+   - Pick a network number (`1`) for single-band, or two numbers (`1,4`) for simultaneous 5 GHz + 2.4 GHz dual-uplink, and enter your password / Enterprise credentials.
+5. Once the script finishes and passes its HTTP check, connect any client to the F680's Wi-Fi or LAN ports.
 
 If anything fails mid-run, `start-repeater` prints the likely cause and a redacted Markdown diagnostic report (credentials, MACs, emails, and public IPs stripped) for issues.
 
-**Other flags:** `--persist`, `--restore`, `--scan-only`, `--serve-only`, `--factory-pass`, and `--enterprise`. Non-interactive runs accept `--ssid`, `--bssid`, `--channel`, `--psk`, and `--serial`.
+**Other flags:** `--band {5g,2.4g,auto,both}`, `--ssid2` / `--psk2` / `--enterprise2` (second network for dual-uplink), `--driver-ko`, `--persist`, `--restore`, `--scan-only`, `--serve-only`, `--factory-pass`, `--enterprise`, `--ss`, and `--kcp`. Non-interactive runs accept `--ssid`, `--bssid`, `--channel`, `--psk`, and `--serial`.
+
+<details>
+<summary>2.4 GHz Upstream & Simultaneous Dual-Uplink (5 GHz + 2.4 GHz)</summary>
+
+By default (no `--band`), onboarding scans **both** 5 GHz and 2.4 GHz so you can pick either band — or pick two networks (`1,4`) for simultaneous dual-uplink:
+
+```bash
+# Single-band 2.4 GHz (longer range through walls; leaves 5 GHz AP free for clients)
+./start-repeater.sh --ip <ROUTER_IP> --band 2.4g --enterprise
+
+# Automatic fallback (prefers 5 GHz, falls back to 2.4 GHz)
+./start-repeater.sh --ip <ROUTER_IP> --band auto --enterprise
+
+# Simultaneous dual-uplink (5 GHz apcli0 + 2.4 GHz apclii0 deterministic policy routing + failover)
+./start-repeater.sh --ip <ROUTER_IP> --band both --enterprise
+```
+
+> **VPN Strongly Recommended for `--band both`:** Dual-uplink splits flows across two upstream IPs (great for per-connection throttling, unstable networks, or combining two APs for up to ~2x aggregate speed). Use a client VPN or `--ss` Shadowsocks so sites/sessions don't see your IP jump between uplinks.
+
+Full details and driver build instructions: [`docs/MT7603E_24GHZ_AND_DUAL_UPLINK.md`](docs/MT7603E_24GHZ_AND_DUAL_UPLINK.md).
+
+</details>
 
 <details>
 <summary>WPA2-Enterprise (eduroam / 802.1X)</summary>
@@ -96,6 +120,8 @@ The `--persist` flow validates both firmware banks, backs up raw rootfs to `fiel
 Stock `mt7615_ap.ko` sends incoming `apcli0` frames into an IDM hardware-forward path (`idm0`) whenever `cg_hdswitch_on` (`/sys/module/mt7615_ap/sections/.bss + 0xf1c`) is `1`, so Linux never sees them. `/userconfig/kmemtool` zeroes that byte via `/dev/kmem` so `RtmpOsPktRcvHandle` falls through to `netif_rx`. From there `repeater_up.sh` pins the 5 GHz IRQ (`wlan4`) to CPU1, associates `apcli0` as a 3-address client, pulls a lease with a static Rust `udhcpc`, and sets up `MASQUERADE` NAT while leaving `br0`, `wlan0`, and `cspd` alone.
 
 - [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md): bring-up flow and manual install steps
+- [`docs/MT7603E_24GHZ_AND_DUAL_UPLINK.md`](docs/MT7603E_24GHZ_AND_DUAL_UPLINK.md): 2.4 GHz APCLI, in-source EAP-TTLS, dead-man-switch driver persistence, and simultaneous dual-uplink ECMP
+- [`docs/OPENWRT_HARDWARE_NOTES.md`](docs/OPENWRT_HARDWARE_NOTES.md): ZX279128 SoC map, PCIe/DMA errata, Linux 4.1.25 ABI, flash/U-Boot notes, and full "what was tried and failed" reference for OpenWrt porting
 - [`docs/TECHNICAL_REPORT.md`](docs/TECHNICAL_REPORT.md): root cause, disassembly, and packet captures
 - [`docs/BOOT_PERSISTENCE.md`](docs/BOOT_PERSISTENCE.md) and [`docs/BOOT_PERSISTENCE_RE.md`](docs/BOOT_PERSISTENCE_RE.md): dual-bank verification and JFFS2 tail persistence
 - [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md): hardware quirks (bogus `apcli0` drop counter, fixed MAC, firmware offsets)

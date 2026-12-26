@@ -519,7 +519,7 @@ def _hook_content_ok(hook_text: str, expected: bytes) -> bool:
 # ---------------------------------------------------------------------------
 # Main persistence flow
 # ---------------------------------------------------------------------------
-def run_persist_flow(ip: str, args, diag, serial: str) -> None:
+def run_persist_flow(ip: str, args, diag, serial: str, require_onboarded: bool = True) -> None:
     """Install and verify verified-tail boot persistence; raises PersistAbort on failure."""
     routes: Dict[str, bytes] = {}
     one_shot: Set[str] = set()
@@ -564,13 +564,14 @@ def run_persist_flow(ip: str, args, diag, serial: str) -> None:
         if "__PERSIST_TOOLS_OK__" not in chk:
             raise PersistAbort("Router is missing a required tool (mtd_debug, curl, upgradetest, wget).")
 
-        chk = tn.cmd(
-            "[ -f /userconfig/repeater_up.sh ] && [ -f /userconfig/upstream.conf ] && "
-            "[ -f /userconfig/verify_repeater.sh ] && echo __PERSIST_FILES_OK__", timeout=10)
-        if "__PERSIST_FILES_OK__" not in chk:
-            raise PersistAbort(
-                "Router is not onboarded yet (missing /userconfig payload). "
-                "Run ./start-repeater.sh normally first, or rerun --persist after onboarding.")
+        if require_onboarded:
+            chk = tn.cmd(
+                "[ -f /userconfig/repeater_up.sh ] && [ -f /userconfig/upstream.conf ] && "
+                "[ -f /userconfig/verify_repeater.sh ] && echo __PERSIST_FILES_OK__", timeout=10)
+            if "__PERSIST_FILES_OK__" not in chk:
+                raise PersistAbort(
+                    "Router is not onboarded yet (missing /userconfig payload). "
+                    "Run ./start-repeater.sh normally first, or rerun --persist after onboarding.")
 
         expected_hook = (PAYLOAD / "autorun.sh").read_bytes()
         hook_out = tn.cmd(
@@ -582,6 +583,9 @@ def run_persist_flow(ip: str, args, diag, serial: str) -> None:
             if hsize != len(expected_hook) or not _hook_content_ok(hook_text, expected_hook):
                 raise PersistAbort(
                     f"{HOOK_PATH} already exists with unexpected content/size; refusing to overwrite.")
+            if not require_onboarded:
+                print("[+] Boot persistence hook is already installed.")
+                return
             vf_out = _verify_repeater(tn)
             if _repeater_verify_ok(vf_out):
                 print("[+] Boot persistence is already installed and the repeater is healthy; nothing to do.")
@@ -590,12 +594,13 @@ def run_persist_flow(ip: str, args, diag, serial: str) -> None:
                 "Boot persistence is already installed, but verify_repeater.sh is not OK. "
                 "Run ./start-repeater.sh --restore to bring the repeater back up.")
 
-        print("[*] Verifying current repeater health before touching flash ...")
-        vf_out = _verify_repeater(tn)
-        if not _repeater_verify_ok(vf_out):
-            raise PersistAbort(
-                "Current repeater is not healthy (verify_repeater.sh failed). "
-                "Run ./start-repeater.sh --restore first.")
+        if require_onboarded:
+            print("[*] Verifying current repeater health before touching flash ...")
+            vf_out = _verify_repeater(tn)
+            if not _repeater_verify_ok(vf_out):
+                raise PersistAbort(
+                    "Current repeater is not healthy (verify_repeater.sh failed). "
+                    "Run ./start-repeater.sh --restore first.")
 
         free_root = parse_df_free_kb(tn.cmd("df -k /", timeout=10), "/")
         free_var = parse_df_free_kb(tn.cmd("df -k /var", timeout=10), "/var")
@@ -813,6 +818,10 @@ def run_persist_flow(ip: str, args, diag, serial: str) -> None:
                 "Bank 0 booted but /etc/rcS.d/S99autorun is missing or differs after JFFS2 mount. "
                 f"Backup: {backup_path}")
         print("[+] /etc/rcS.d/S99autorun is present after boot.")
+
+        if not require_onboarded:
+            print(f"[+] Pre-persist raw rootfs backup kept at: {backup_path}")
+            return
 
         print("[*] Waiting for automatic boot bring-up (25 s delay + repeater_up, up to 160 s) ...")
         deadline = time.time() + 160.0
