@@ -496,8 +496,8 @@ def parse_restore_status(restore_out: str, verify_out: str) -> Tuple[bool, str]:
     return True, "OK"
 
 
-def parse_scan(text: str):
-    """Parse the fixed-width wlandiagcli scan 1 table."""
+def parse_scan(text: str, band: str = "5G"):
+    """Parse the fixed-width wlandiagcli scan 0/1 table."""
     rows = []
     for line in text.splitlines():
         line = line.rstrip("\r")
@@ -515,38 +515,86 @@ def parse_scan(text: str):
         if not ssid:
             ssid = "<hidden>"
         rows.append({"ssid": ssid, "bssid": bssid, "signal": sig,
-                     "channel": ch, "security": sec})
+                     "channel": ch, "security": sec, "band": band})
+    return rows
+
+
+def parse_site_survey_24g(text: str):
+    """Parse MediaTek `iwpriv wlan0 get_site_survey` 2.4 GHz scan output."""
+    rows = []
+    bssid_re = re.compile(r"([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})")
+    for line in text.splitlines():
+        line = line.rstrip("\r")
+        m_head = re.match(r"^\s*\d+\s+(\d+)\s+", line)
+        if not m_head:
+            continue
+        ch = m_head.group(1)
+        if not (1 <= int(ch) <= 14):
+            continue
+        m_bssid = bssid_re.search(line, m_head.end())
+        if not m_bssid:
+            continue
+        bssid = m_bssid.group(1)
+        ssid = line[m_head.end():m_bssid.start()].strip()
+        if not ssid:
+            ssid = "<hidden>"
+        rest = line[m_bssid.end():].split()
+        sec = rest[0] if len(rest) >= 1 else ""
+        sig = (rest[1] + "%") if len(rest) >= 2 and rest[1].lstrip("-").isdigit() else (rest[1] if len(rest) >= 2 else "")
+        rows.append({"ssid": ssid, "bssid": bssid, "signal": sig,
+                     "channel": ch, "security": sec, "band": "2.4G"})
     return rows
 
 
 def group_networks(rows):
-    """One row per SSID, preferring WPA2-PSK-AES and the strongest signal."""
+    """One row per (SSID, band), preferring WPA2-PSK-AES and the strongest signal."""
     best = {}
+    bands_present = {r.get("band", "5G") for r in rows}
+    multi_band = len(bands_present) > 1
     for r in rows:
         sec = r["security"]
         try:
             sig = int(re.sub(r"[^0-9-]", "", r["signal"]) or -999)
         except ValueError:
             sig = -999
-        pref = 1000 if "WPA2-PSK-AES" in sec else 0
+        pref = 1000 if ("WPA2-PSK-AES" in sec or "WPA2PSK/AES" in sec) else 0
         score = pref + sig
-        key = r["ssid"]
+        key = (r["ssid"], r.get("band", "5G")) if multi_band else r["ssid"]
         if key not in best or score > best[key][0]:
             best[key] = (score, r)
     return [v[1] for v in best.values()]
 
 
-def print_networks(nets, enterprise_mode: bool = False) -> None:
+def print_networks(nets, enterprise_mode: bool = False, show_band: bool = False) -> None:
     print()
-    print(f"  {'#':>3}  {'SSID':<32} {'BSSID':<18} {'Signal':>7}  {'Ch':>3}  Security")
-    print("  " + "-" * 86)
-    for i, n in enumerate(nets, 1):
-        print(f"  {i:>3}  {n['ssid'][:32]:<32} {n['bssid']:<18} "
-              f"{n['signal']:>7}  {n['channel']:>3}  {n['security']}")
+    if show_band:
+        print(f"  {'#':>3}  {'Band':<5} {'SSID':<30} {'BSSID':<18} {'Signal':>7}  {'Ch':>3}  Security")
+        print("  " + "-" * 91)
+        for i, n in enumerate(nets, 1):
+            print(f"  {i:>3}  {n.get('band', '5G'):<5} {n['ssid'][:30]:<30} {n['bssid']:<18} "
+                  f"{n['signal']:>7}  {n['channel']:>3}  {n['security']}")
+    else:
+        print(f"  {'#':>3}  {'SSID':<32} {'BSSID':<18} {'Signal':>7}  {'Ch':>3}  Security")
+        print("  " + "-" * 86)
+        for i, n in enumerate(nets, 1):
+            print(f"  {i:>3}  {n['ssid'][:32]:<32} {n['bssid']:<18} "
+                  f"{n['signal']:>7}  {n['channel']:>3}  {n['security']}")
     print()
     if enterprise_mode:
         print("  [*] Note: ZTE firmware often displays WPA2-Enterprise APs as 'No Security'")
         print("      in the Security column above. Select your network number as normal.\n")
+
+
+def print_dual_uplink_vpn_notice() -> None:
+    print()
+    print("  [!] Dual-Uplink Mode (5 GHz + 2.4 GHz active simultaneously):")
+    print("      Traffic flows are split across both upstream radios (ECMP multipath +")
+    print("      automatic failover), which helps with per-connection throttling, unstable")
+    print("      APs, or combining two separate networks for up to ~2x aggregate speed.")
+    print("      NOTE: Because each radio gets its own upstream IP, you should almost")
+    print("      certainly use a VPN (client VPN or --ss Shadowsocks) so websites and")
+    print("      sessions do not see your source IP jump between uplinks.")
+    print()
 
 
 def start_server(port: int, routes: Dict[str, bytes], one_shot: Set[str]):
@@ -630,6 +678,35 @@ def main() -> None:
     ap.add_argument("--channel", default=None, help="non-interactive channel")
     ap.add_argument("--psk", default=None, help="non-interactive PSK (avoid; use interactive prompt)")
 
+    # Dual-band / dual-uplink flags
+    ap.add_argument("--band", default=None, choices=["5g", "2.4g", "auto", "both"],
+                    help="upstream radio band: 5g, 2.4g, auto (5g -> 2.4g fallback), or "
+                         "both (simultaneous dual-uplink ECMP; VPN recommended). "
+                         "Omit to scan both bands and pick 1 or 2 networks interactively.")
+    ap.add_argument("--ssid2", default=None,
+                    help="second upstream SSID (2.4 GHz apclii0) for simultaneous dual-uplink (implies --band both)")
+    ap.add_argument("--bssid2", default=None, help="optional BSSID for the 2.4 GHz second network")
+    ap.add_argument("--channel2", default=None, help="optional channel (1-14) for the 2.4 GHz second network")
+    ap.add_argument("--psk2", default=None, help="PSK for the 2.4 GHz second network (empty for Open)")
+    ap.add_argument("--enterprise2", action="store_true",
+                    help="enable WPA2-Enterprise (EAP-TTLS/PAP) on the 2.4 GHz second network")
+    ap.add_argument("--eap-identity2", default=None,
+                    help="WPA2-Enterprise identity for the 2.4 GHz second network (implies --enterprise2)")
+    ap.add_argument("--eap-password2", default=None,
+                    help="WPA2-Enterprise password for the 2.4 GHz second network")
+    ap.add_argument("--eap-anon-identity2", default=None,
+                    help="optional outer anonymous identity for the 2.4 GHz second network")
+    ap.add_argument("--eap-ca2", default=None,
+                    help="optional PEM root CA path for the 2.4 GHz second network")
+    ap.add_argument("--tls12-only2", action="store_true",
+                    help="restrict 2.4 GHz EAP-TTLS strictly to TLS 1.2")
+    ap.add_argument("--weight-5g", default="1",
+                    help="ECMP multipath weight for 5 GHz apcli0 in --band both mode (default: 1)")
+    ap.add_argument("--weight-24g", default="1",
+                    help="ECMP multipath weight for 2.4 GHz apclii0 in --band both mode (default: 1)")
+    ap.add_argument("--driver-ko", default=None,
+                    help="path to custom-compiled mt7603e_ap.ko (needed for 2.4 GHz / dual-uplink)")
+
     # Enterprise support flags (low-key opt-in)
     ap.add_argument("--enterprise", action="store_true",
                     help="enable WPA2-Enterprise (EAP-TTLS/PAP) client mode")
@@ -671,6 +748,10 @@ def main() -> None:
 
     if args.eap_identity:
         args.enterprise = True
+    if args.eap_identity2:
+        args.enterprise2 = True
+    if any([args.ssid2, args.bssid2, args.channel2, args.psk2, args.enterprise2]):
+        args.band = "both"
     if args.kcp:
         args.ss = True
     if any([args.ss_server, args.ss_port, args.ss_method, args.ss_password]):
@@ -680,7 +761,8 @@ def main() -> None:
         print("[-] --persist cannot be combined with --scan-only or --restore.")
         sys.exit(2)
     has_onboarding_flags = bool(args.ssid or args.bssid or args.channel or args.psk
-                                or args.enterprise or args.ss or args.kcp)
+                                or args.band or args.ssid2
+                                or args.enterprise or args.enterprise2 or args.ss or args.kcp)
 
     diag = DiagnosticCollector("init", "Onboarding started")
 
@@ -811,10 +893,21 @@ def main() -> None:
         diag.module_info = m_info
 
     sec_out = tn.cmd("[ -f /sys/module/mt7615_ap/sections/.bss ] && [ -f /sys/module/mt7615_ap/sections/.text ] && echo __SECTIONS_OK__", timeout=10)
-    if "__SECTIONS_OK__" not in sec_out:
+    have_5g_drv = "__SECTIONS_OK__" in sec_out
+    apclii_out = tn.cmd("[ -e /sys/class/net/apclii0 ] && echo __APCLII0_OK__", timeout=10)
+    have_24g_apcli = "__APCLII0_OK__" in apclii_out
+
+    if args.band == "5g" and not have_5g_drv:
         diag.stage = "router_preflight"
         diag.summary = "mt7615_ap kernel module sections (.bss / .text) not found. 5 GHz Wi-Fi driver is not active."
         diag.recent_logs = sec_out
+        diag.print_failure_screen()
+        tn.close()
+        sys.exit(1)
+    if not have_5g_drv and not have_24g_apcli:
+        diag.stage = "router_preflight"
+        diag.summary = "Neither 5 GHz mt7615_ap nor 2.4 GHz apclii0 (custom mt7603e_ap.ko) is active."
+        diag.recent_logs = sec_out + "\n" + apclii_out
         diag.print_failure_screen()
         tn.close()
         sys.exit(1)
@@ -823,7 +916,7 @@ def main() -> None:
     free_kb = parse_df_free_kb(df_out)
     diag.free_kb = free_kb
     required_kb = 1500
-    if args.enterprise:
+    if args.enterprise or args.enterprise2:
         required_kb += 1300
     if args.ss:
         required_kb += 700
@@ -837,7 +930,12 @@ def main() -> None:
         tn.close()
         sys.exit(1)
 
-    print(f"[+] Preflight passed: mt7615_ap active, {free_kb} KB available on /userconfig.")
+    drv_summary = []
+    if have_5g_drv:
+        drv_summary.append("mt7615_ap (5G)")
+    if have_24g_apcli:
+        drv_summary.append("mt7603e_ap apclii0 (2.4G)")
+    print(f"[+] Preflight passed: {', '.join(drv_summary)} active, {free_kb} KB available on /userconfig.")
 
     if args.persist and not has_onboarding_flags:
         chk = tn.cmd("[ -f /userconfig/repeater_up.sh ] && [ -f /userconfig/upstream.conf ] && "
@@ -887,19 +985,39 @@ def main() -> None:
         tn.close()
         return
 
-    print("[*] Scanning 5G from the router ...")
-    scan_out = tn.cmd("wlandiagcli scan 1", timeout=35)
-    rows = parse_scan(scan_out)
+    # Dual-band scan (default when --band is omitted, or filtered by --band 5g / 2.4g)
+    scan_5g = (args.band in (None, "5g", "auto", "both")) and have_5g_drv
+    scan_24g = (args.band in (None, "2.4g", "auto", "both"))
+
+    rows = []
+    if scan_5g:
+        print("[*] Scanning 5 GHz from the router ...")
+        scan5_out = tn.cmd("wlandiagcli scan 1", timeout=35)
+        rows.extend(parse_scan(scan5_out, band="5G"))
+    if scan_24g:
+        print("[*] Scanning 2.4 GHz from the router ...")
+        if have_24g_apcli:
+            scan24_out = tn.cmd("iwpriv wlan0 set SiteSurvey=1 >/dev/null 2>&1; sleep 3; iwpriv wlan0 get_site_survey", timeout=25)
+            rows.extend(parse_site_survey_24g(scan24_out))
+        else:
+            scan24_out = tn.cmd("wlandiagcli scan 0", timeout=35)
+            rows.extend(parse_scan(scan24_out, band="2.4G"))
+
     nets = group_networks(rows)
+    show_band = (args.band is None) or (args.band in ("auto", "both")) or (len({n.get("band") for n in nets}) > 1)
+    chosen = None
+    chosen2 = None
+    selected_band = args.band
+
     if not nets:
-        print("[-] No parsable 5G networks found. The F680's client radio is 5 GHz only;")
-        print("    a 2.4 GHz-only upstream cannot be used.")
+        print("[-] No parsable Wi-Fi networks found.")
         if args.scan_only:
             tn.close()
             return
         if args.ssid:
             chosen = {"ssid": args.ssid, "bssid": args.bssid or "",
-                      "channel": args.channel or "", "security": "manual"}
+                      "channel": args.channel or "", "security": "manual",
+                      "band": "2.4G" if args.band == "2.4g" else "5G"}
         else:
             print("Enter the network manually (leave BSSID/channel empty to scan):")
             ssid = input("SSID: ").strip()
@@ -910,33 +1028,85 @@ def main() -> None:
                 tn.close()
                 sys.exit(1)
             chosen = {"ssid": ssid, "bssid": input("BSSID (optional): ").strip(),
-                       "channel": input("Channel (optional): ").strip(),
-                       "security": "manual"}
+                      "channel": input("Channel (optional): ").strip(),
+                      "security": "manual", "band": "2.4G" if args.band == "2.4g" else "5G"}
     else:
-        print_networks(nets, enterprise_mode=args.enterprise)
+        print_networks(nets, enterprise_mode=(args.enterprise or args.enterprise2), show_band=show_band)
+        if not have_24g_apcli and scan_24g:
+            print("  [*] Note: 2.4 GHz networks require the custom mt7603e_ap.ko driver")
+            print("      (see docs/MT7603E_24GHZ_AND_DUAL_UPLINK.md or pass --driver-ko).\n")
         if args.scan_only:
             tn.close()
             return
         if args.ssid:
-            chosen = {"ssid": args.ssid, "bssid": args.bssid or "", "channel": args.channel or ""}
+            want_band = "2.4G" if args.band == "2.4g" else "5G"
+            chosen = {"ssid": args.ssid, "bssid": args.bssid or "",
+                      "channel": args.channel or "", "security": "manual", "band": want_band}
             for n in nets:
-                if n["ssid"] == args.ssid:
-                    chosen = n
+                if n["ssid"] == args.ssid and (args.band in (None, "auto") or n.get("band") == want_band):
+                    chosen = dict(n)
+                    if args.bssid:
+                        chosen["bssid"] = args.bssid
+                    if args.channel:
+                        chosen["channel"] = args.channel
                     break
+            if args.band == "both" and args.ssid2:
+                chosen2 = {"ssid": args.ssid2, "bssid": args.bssid2 or "",
+                           "channel": args.channel2 or "", "security": "manual", "band": "2.4G"}
+                for n in nets:
+                    if n["ssid"] == args.ssid2 and n.get("band") == "2.4G":
+                        chosen2 = dict(n)
+                        if args.bssid2:
+                            chosen2["bssid"] = args.bssid2
+                        if args.channel2:
+                            chosen2["channel"] = args.channel2
+                        break
         else:
+            prompt_txt = (
+                "Select network number (or two like '1,4' for simultaneous 5G + 2.4G dual-uplink): "
+                if show_band else "Select network number: "
+            )
             while True:
-                raw = input("Select network number: ").strip()
-                if raw.isdigit() and 1 <= int(raw) <= len(nets):
-                    chosen = nets[int(raw) - 1]
+                raw = input(prompt_txt).strip()
+                parts = [p.strip() for p in re.split(r"[\s,+]+", raw) if p.strip()]
+                if len(parts) == 1 and parts[0].isdigit() and 1 <= int(parts[0]) <= len(nets):
+                    chosen = nets[int(parts[0]) - 1]
                     break
-                print("  enter a number from the list")
+                if len(parts) == 2 and all(p.isdigit() and 1 <= int(p) <= len(nets) for p in parts):
+                    a, b = nets[int(parts[0]) - 1], nets[int(parts[1]) - 1]
+                    if a.get("band") == b.get("band"):
+                        print("  dual-uplink requires one 5G network and one 2.4G network")
+                        continue
+                    chosen = a if a.get("band") == "5G" else b
+                    chosen2 = b if a.get("band") == "5G" else a
+                    selected_band = "both"
+                    break
+                print("  enter a valid number (or two numbers '5G,2.4G') from the list")
+
+    if selected_band is None:
+        selected_band = "2.4g" if chosen.get("band") == "2.4G" else "5g"
+    if selected_band == "both":
+        print_dual_uplink_vpn_notice()
+        if chosen2 is None and args.ssid2:
+            chosen2 = {"ssid": args.ssid2, "bssid": args.bssid2 or "",
+                       "channel": args.channel2 or "", "security": "manual", "band": "2.4G"}
+
+    need_5g = selected_band in ("5g", "both") or (selected_band == "auto" and have_5g_drv)
+    need_24g = selected_band in ("2.4g", "both", "auto")
 
     diag.add_secret(chosen.get("ssid"))
     diag.add_secret(chosen.get("bssid"))
+    if chosen2:
+        diag.add_secret(chosen2.get("ssid"))
+        diag.add_secret(chosen2.get("bssid"))
 
     # Credential collection
     routes: Dict[str, bytes] = {}
     one_shot: Set[str] = set()
+    eap_password = ""
+    ca_bytes = b""
+    eap_password2 = ""
+    ca_bytes2 = b""
 
     if args.enterprise:
         eap_identity = args.eap_identity
@@ -979,7 +1149,6 @@ def main() -> None:
                 ca_path_input = ""
             ca_path = ca_path_input if ca_path_input else None
 
-        ca_bytes = b""
         if ca_path:
             ca_p = Path(ca_path).expanduser().resolve()
             if not ca_p.is_file():
@@ -998,17 +1167,8 @@ def main() -> None:
                 sys.exit(1)
             ca_bytes = ca_p.read_bytes()
 
-        # Ephemeral routes for sensitive enterprise files
-        pass_token = secrets.token_hex(16)
-        routes[f"/pass-{pass_token}.bin"] = eap_password.encode("utf-8")
-        one_shot.add(f"/pass-{pass_token}.bin")
-
-        ca_token = secrets.token_hex(16)
-        if ca_bytes:
-            routes[f"/ca-{ca_token}.pem"] = ca_bytes
-            one_shot.add(f"/ca-{ca_token}.pem")
-
         cfg_content = (
+            f"UP_BAND={shq(selected_band)}\n"
             f"UP_AUTH='wpa2-eap'\n"
             f"UP_SSID={shq(chosen['ssid'])}\n"
             f"UP_PSK=''\n"
@@ -1044,12 +1204,66 @@ def main() -> None:
                     sys.exit(1)
 
         cfg_content = (
+            f"UP_BAND={shq(selected_band)}\n"
             f"UP_AUTH={'wpa2-psk' if psk else 'open'}\n"
             f"UP_SSID={shq(chosen['ssid'])}\n"
             f"UP_PSK={shq(psk)}\n"
             f"UP_BSSID={shq(chosen['bssid'])}\n"
             f"UP_CHANNEL={shq(chosen['channel'])}\n"
         )
+
+    # Optional second (2.4 GHz) network credentials when UP_BAND='both'
+    if selected_band == "both":
+        cfg_content += (
+            f"UP_WEIGHT_5G={shq(args.weight_5g)}\n"
+            f"UP_WEIGHT_24G={shq(args.weight_24g)}\n"
+        )
+        if chosen2 and chosen2["ssid"] != chosen["ssid"]:
+            if args.enterprise2:
+                id2 = args.eap_identity2 or input(f"Enterprise identity for 2.4G {chosen2['ssid']}: ").strip()
+                pw2 = args.eap_password2 if args.eap_password2 is not None else getpass.getpass(f"Enterprise password for {id2}: ")
+                if not id2 or not pw2:
+                    diag.stage = "association"
+                    diag.summary = "2.4G WPA2-Enterprise identity/password cannot be empty."
+                    diag.print_failure_screen()
+                    tn.close()
+                    sys.exit(1)
+                diag.add_secret(id2)
+                diag.add_secret(pw2)
+                eap_password2 = pw2
+                if args.eap_ca2:
+                    ca_bytes2 = Path(args.eap_ca2).expanduser().resolve().read_bytes()
+                cfg_content += (
+                    f"UP24_AUTH='wpa2-eap'\n"
+                    f"UP24_SSID={shq(chosen2['ssid'])}\n"
+                    f"UP24_PSK=''\n"
+                    f"UP24_BSSID={shq(chosen2['bssid'])}\n"
+                    f"UP24_CHANNEL={shq(chosen2['channel'])}\n"
+                    f"UP24_EAP_IDENTITY={shq(id2)}\n"
+                    f"UP24_EAP_ANON_ID={shq(args.eap_anon_identity2 or '')}\n"
+                    f"UP24_EAP_CA={shq('/userconfig/eap_ca_24g.pem' if ca_bytes2 else '')}\n"
+                    f"UP24_EAP_TLS12_ONLY={'1' if args.tls12_only2 else '0'}\n"
+                )
+            else:
+                psk2 = args.psk2
+                if psk2 is None:
+                    psk2 = getpass.getpass(
+                        f"Wi-Fi password for 2.4G {chosen2['ssid']} (press Enter for Open AP): ")
+                if psk2:
+                    diag.add_secret(psk2)
+                cfg_content += (
+                    f"UP24_AUTH={'wpa2-psk' if psk2 else 'open'}\n"
+                    f"UP24_SSID={shq(chosen2['ssid'])}\n"
+                    f"UP24_PSK={shq(psk2)}\n"
+                    f"UP24_BSSID={shq(chosen2['bssid'])}\n"
+                    f"UP24_CHANNEL={shq(chosen2['channel'])}\n"
+                )
+        elif chosen2:
+            # Same SSID on both bands: pin 2.4G BSSID/channel if discovered, reuse UP_* auth/creds
+            cfg_content += (
+                f"UP24_BSSID={shq(chosen2['bssid'])}\n"
+                f"UP24_CHANNEL={shq(chosen2['channel'])}\n"
+            )
 
     conf_token = secrets.token_hex(16)
     ss_password = ""
@@ -1127,10 +1341,12 @@ def main() -> None:
     # Layer C: Verified Upload & Driver Fingerprint Guard
     print("[*] Layer C: Uploading payload and verifying driver offsets ...")
     base_files = ["kmemtool", "udhcpc", "udhcpc.script", "repeater_up.sh",
-                  "restore_after_boot.sh", "verify_repeater.sh"]
+                  "restore_after_boot.sh", "verify_repeater.sh", "pre_cspd.sh"]
     files = list(base_files)
-    if args.enterprise:
-        files += ["eap_ttls", "f680_rsn_patch.ko"]
+    if args.enterprise or args.enterprise2:
+        files += ["eap_ttls"]
+    if args.enterprise and need_5g:
+        files += ["f680_rsn_patch.ko"]
     if args.ss:
         files += ["ss-redir"]
     if args.kcp:
@@ -1242,103 +1458,169 @@ def main() -> None:
             sys.exit(1)
         print(f"    ss_pass: verified ({actual_size} bytes)")
 
-    # Flush configuration, credentials, and CA certificate to JFFS2 flash
-    tn.cmd("sync", timeout=10)
-
-    # Driver Fingerprint Guard: verify cg_hdswitch_on offset
-    bss_out = tn.cmd("cat /sys/module/mt7615_ap/sections/.bss 2>/dev/null", timeout=10)
-    bss_addr, bss_err = parse_kernel_hex_address(bss_out)
-    if bss_addr is None:
-        diag.stage = "driver_fingerprint"
-        diag.summary = f"Failed to read mt7615_ap .bss section base address: {bss_err} (raw: '{bss_out.strip()}')."
-        diag.recent_logs = bss_out
-        diag.print_failure_screen()
-        tn.close()
-        httpd.shutdown()
-        sys.exit(1)
-    bss_hex = f"{bss_addr:08x}"
-
-    cg_out = tn.cmd(f"/userconfig/kmemtool /dev/kmem {bss_hex} f1c r", timeout=10)
-    cg_val, cg_token = parse_cg_readback(cg_out)
-    diag.cg_readback = cg_token
-    if cg_val not in ("00", "01"):
-        diag.stage = "driver_fingerprint"
-        diag.summary = f"cg_hdswitch_on readback at .bss+0xf1c returned '{cg_token}' (expected '00' or '01'). Unsupported mt7615 driver build."
-        diag.recent_logs = cg_out
-        diag.print_failure_screen()
-        tn.close()
-        httpd.shutdown()
-        sys.exit(1)
-
-    # In enterprise mode, verify eap_ttls driver structure compatibility before association
-    if args.enterprise:
-        # Per-site driver .text fingerprint table for mt7615_ap.ko (ZTEGF680606MA)
-        rsn_sites = [
-            ("WPAMakeRSNIE+0xf8", "90e08", ("90", "d0")),
-            ("ApCliMlmeAssocReqAction+0x29c", "4b91c", ("90", "d0")),
-            ("PMF_MakeRsnIeGMgmtCipher+0x5b", "11ca57", ("1a", "ea")),
-        ]
-        text_out = tn.cmd("cat /sys/module/mt7615_ap/sections/.text 2>/dev/null", timeout=10)
-        text_addr, text_err = parse_kernel_hex_address(text_out)
-        if text_addr is None:
-            diag.stage = "driver_fingerprint"
-            diag.summary = (f"Failed to read mt7615_ap .text section base address: "
-                            f"{text_err} (raw: '{text_out.strip()}').")
-            diag.recent_logs = text_out
+    if eap_password2:
+        pass2_bytes = eap_password2.encode("utf-8")
+        pass2_token = secrets.token_hex(8)
+        routes[f"/pass2-{pass2_token}.bin"] = pass2_bytes
+        one_shot.add(f"/pass2-{pass2_token}.bin")
+        cmd = (f"wget -q -O /userconfig/eap_pass_24g {base}/pass2-{pass2_token}.bin && "
+               f"chmod 600 /userconfig/eap_pass_24g; ls -l /userconfig/eap_pass_24g")
+        out = tn.cmd(cmd, timeout=20)
+        if parse_ls_size(out, "/userconfig/eap_pass_24g") != len(pass2_bytes):
+            diag.stage = "upload_verification"
+            diag.summary = "Failed to upload /userconfig/eap_pass_24g."
             diag.print_failure_screen()
             tn.close()
             httpd.shutdown()
             sys.exit(1)
-        text_hex = f"{text_addr:08x}"
-        for site_name, offset_hex, expected_vals in rsn_sites:
-            site_out = tn.cmd(
-                f"/userconfig/kmemtool /dev/kmem {text_hex} {offset_hex} r", timeout=10)
-            site_val, site_token = parse_cg_readback(site_out)
-            if site_val not in expected_vals:
-                exp_str = "' or '".join(expected_vals)
-                diag.stage = "driver_fingerprint"
-                diag.summary = (
-                    f"{site_name} readback at .text+0x{offset_hex} returned "
-                    f"'{site_token}' (expected '{exp_str}'). Unsupported mt7615 "
-                    f"driver build.")
-                diag.recent_logs = site_out
+        print(f"    eap_pass_24g: verified ({len(pass2_bytes)} bytes)")
+        if ca_bytes2:
+            ca2_token = secrets.token_hex(8)
+            routes[f"/ca2-{ca2_token}.pem"] = ca_bytes2
+            one_shot.add(f"/ca2-{ca2_token}.pem")
+            cmd = (f"wget -q -O /userconfig/eap_ca_24g.pem {base}/ca2-{ca2_token}.pem && "
+                   f"chmod 644 /userconfig/eap_ca_24g.pem; ls -l /userconfig/eap_ca_24g.pem")
+            out = tn.cmd(cmd, timeout=20)
+            if parse_ls_size(out, "/userconfig/eap_ca_24g.pem") != len(ca_bytes2):
+                diag.stage = "upload_verification"
+                diag.summary = "Failed to upload /userconfig/eap_ca_24g.pem."
                 diag.print_failure_screen()
                 tn.close()
                 httpd.shutdown()
                 sys.exit(1)
-            print(f"[+] {site_name} readback: {site_val} (expected {' or '.join(expected_vals)}).")
+            print(f"    eap_ca_24g.pem: verified ({len(ca_bytes2)} bytes)")
 
-        kmem_ver = tn.cmd("/userconfig/eap_ttls --verify-kmem; echo __VERIFY_KMEM_RC=$?__", timeout=15)
-        diag.kmem_diag = kmem_ver
-        if "__VERIFY_KMEM_RC=0" not in kmem_ver:
-            diag.stage = "driver_kmem_guard"
-            diag.summary = "eap_ttls --verify-kmem failed with non-zero exit code."
-            diag.recent_logs = kmem_ver
+    # Optional custom 2.4 GHz driver staging (mt7603e_ap.ko) + dead-man-switch persistence
+    if need_24g:
+        drv_path = Path(args.driver_ko).expanduser().resolve() if args.driver_ko else None
+        if drv_path is None:
+            for cand in (PAYLOAD / "mt7603e_ap.ko",
+                         Path(tempfile.gettempdir()) / "opencode" / "build" / "mt7603e_ap.ko"):
+                if cand.is_file():
+                    drv_path = cand
+                    break
+        if drv_path and drv_path.is_file():
+            drv_bytes = drv_path.read_bytes()
+            ko_ls = tn.cmd("ls -l /userconfig/mt7603e_ap.ko 2>/dev/null", timeout=10)
+            if parse_ls_size(ko_ls, "/userconfig/mt7603e_ap.ko") != len(drv_bytes):
+                ko_tok = secrets.token_hex(8)
+                routes[f"/ko-{ko_tok}.ko"] = drv_bytes
+                one_shot.add(f"/ko-{ko_tok}.ko")
+                cmd = (f"wget -q -O /userconfig/mt7603e_ap.ko.new {base}/ko-{ko_tok}.ko && "
+                       f"chmod 644 /userconfig/mt7603e_ap.ko.new && "
+                       f"mv -f /userconfig/mt7603e_ap.ko.new /userconfig/mt7603e_ap.ko; "
+                       f"ls -l /userconfig/mt7603e_ap.ko")
+                out = tn.cmd(cmd, timeout=60)
+                if parse_ls_size(out, "/userconfig/mt7603e_ap.ko") != len(drv_bytes):
+                    diag.stage = "upload_verification"
+                    diag.summary = "Failed to upload custom mt7603e_ap.ko."
+                    diag.print_failure_screen()
+                    tn.close()
+                    httpd.shutdown()
+                    sys.exit(1)
+                print(f"    mt7603e_ap.ko: uploaded and verified ({len(drv_bytes)} bytes)")
+            else:
+                print(f"    mt7603e_ap.ko: verified ({len(drv_bytes)} bytes)")
+            tn.cmd(f"echo {len(drv_bytes)} > /userconfig/mt7603e_ap.size; "
+                   f"echo 1 > /userconfig/mt7603_persist; "
+                   f"echo 1 > /userconfig/try_mt7603; sync", timeout=15)
+
+    # Flush configuration, credentials, and CA certificate to JFFS2 flash
+    tn.cmd("sync", timeout=10)
+
+    # Driver Fingerprint Guard: verify mt7615_ap offsets when 5 GHz is active
+    if need_5g and have_5g_drv:
+        bss_out = tn.cmd("cat /sys/module/mt7615_ap/sections/.bss 2>/dev/null", timeout=10)
+        bss_addr, bss_err = parse_kernel_hex_address(bss_out)
+        if bss_addr is None:
+            diag.stage = "driver_fingerprint"
+            diag.summary = f"Failed to read mt7615_ap .bss section base address: {bss_err} (raw: '{bss_out.strip()}')."
+            diag.recent_logs = bss_out
+            diag.print_failure_screen()
+            tn.close()
+            httpd.shutdown()
+            sys.exit(1)
+        bss_hex = f"{bss_addr:08x}"
+
+        cg_out = tn.cmd(f"/userconfig/kmemtool /dev/kmem {bss_hex} f1c r", timeout=10)
+        cg_val, cg_token = parse_cg_readback(cg_out)
+        diag.cg_readback = cg_token
+        if cg_val not in ("00", "01"):
+            diag.stage = "driver_fingerprint"
+            diag.summary = f"cg_hdswitch_on readback at .bss+0xf1c returned '{cg_token}' (expected '00' or '01'). Unsupported mt7615 driver build."
+            diag.recent_logs = cg_out
             diag.print_failure_screen()
             tn.close()
             httpd.shutdown()
             sys.exit(1)
 
-        t_val, j_val, k_err = parse_verify_kmem(kmem_ver)
-        if t_val is None or j_val is None:
-            diag.stage = "driver_kmem_guard"
-            diag.summary = f"Driver compatibility check failed: {k_err}."
-            diag.recent_logs = kmem_ver
-            diag.print_failure_screen()
-            tn.close()
-            httpd.shutdown()
-            sys.exit(1)
+        if args.enterprise:
+            rsn_sites = [
+                ("WPAMakeRSNIE+0xf8", "90e08", ("90", "d0")),
+                ("ApCliMlmeAssocReqAction+0x29c", "4b91c", ("90", "d0")),
+                ("PMF_MakeRsnIeGMgmtCipher+0x5b", "11ca57", ("1a", "ea")),
+            ]
+            text_out = tn.cmd("cat /sys/module/mt7615_ap/sections/.text 2>/dev/null", timeout=10)
+            text_addr, text_err = parse_kernel_hex_address(text_out)
+            if text_addr is None:
+                diag.stage = "driver_fingerprint"
+                diag.summary = (f"Failed to read mt7615_ap .text section base address: "
+                                f"{text_err} (raw: '{text_out.strip()}').")
+                diag.recent_logs = text_out
+                diag.print_failure_screen()
+                tn.close()
+                httpd.shutdown()
+                sys.exit(1)
+            text_hex = f"{text_addr:08x}"
+            for site_name, offset_hex, expected_vals in rsn_sites:
+                site_out = tn.cmd(
+                    f"/userconfig/kmemtool /dev/kmem {text_hex} {offset_hex} r", timeout=10)
+                site_val, site_token = parse_cg_readback(site_out)
+                if site_val not in expected_vals:
+                    exp_str = "' or '".join(expected_vals)
+                    diag.stage = "driver_fingerprint"
+                    diag.summary = (
+                        f"{site_name} readback at .text+0x{offset_hex} returned "
+                        f"'{site_token}' (expected '{exp_str}'). Unsupported mt7615 "
+                        f"driver build.")
+                    diag.recent_logs = site_out
+                    diag.print_failure_screen()
+                    tn.close()
+                    httpd.shutdown()
+                    sys.exit(1)
+                print(f"[+] {site_name} readback: {site_val} (expected {' or '.join(expected_vals)}).")
 
-        exp_from = t_val + 0x902a4
-        exp_to = t_val + 0x90244
-        if j_val != exp_from and j_val != exp_to:
-            diag.stage = "driver_kmem_guard"
-            diag.summary = f"Driver compatibility check failed: jt0=0x{j_val:08x} (expected 0x{exp_from:08x} or 0x{exp_to:08x})."
-            diag.recent_logs = kmem_ver
-            diag.print_failure_screen()
-            tn.close()
-            httpd.shutdown()
-            sys.exit(1)
+            kmem_ver = tn.cmd("/userconfig/eap_ttls --verify-kmem; echo __VERIFY_KMEM_RC=$?__", timeout=15)
+            diag.kmem_diag = kmem_ver
+            if "__VERIFY_KMEM_RC=0" not in kmem_ver:
+                diag.stage = "driver_kmem_guard"
+                diag.summary = "eap_ttls --verify-kmem failed with non-zero exit code."
+                diag.recent_logs = kmem_ver
+                diag.print_failure_screen()
+                tn.close()
+                httpd.shutdown()
+                sys.exit(1)
+
+            t_val, j_val, k_err = parse_verify_kmem(kmem_ver)
+            if t_val is None or j_val is None:
+                diag.stage = "driver_kmem_guard"
+                diag.summary = f"Driver compatibility check failed: {k_err}."
+                diag.recent_logs = kmem_ver
+                diag.print_failure_screen()
+                tn.close()
+                httpd.shutdown()
+                sys.exit(1)
+
+            exp_from = t_val + 0x902a4
+            exp_to = t_val + 0x90244
+            if j_val != exp_from and j_val != exp_to:
+                diag.stage = "driver_kmem_guard"
+                diag.summary = f"Driver compatibility check failed: jt0=0x{j_val:08x} (expected 0x{exp_from:08x} or 0x{exp_to:08x})."
+                diag.recent_logs = kmem_ver
+                diag.print_failure_screen()
+                tn.close()
+                httpd.shutdown()
+                sys.exit(1)
 
     print("[+] Layer C passed: payload verified, driver offsets matched.")
 

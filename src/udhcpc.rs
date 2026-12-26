@@ -16,7 +16,7 @@ use std::ffi::{c_void, CString};
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, UdpSocket};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::FromRawFd;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,10 +27,25 @@ const OFFER: u8 = 2;
 const REQUEST: u8 = 3;
 const ACK: u8 = 5;
 
+const AF_INET: i32 = 2;
+const SOCK_DGRAM: i32 = 2;
 const SOL_SOCKET: i32 = 1;
+const SO_REUSEADDR: i32 = 2;
+const SO_BROADCAST: i32 = 6;
 const SO_BINDTODEVICE: i32 = 25;
 
+#[repr(C)]
+struct SockAddrIn {
+    sin_family: u16,
+    sin_port: u16,
+    sin_addr: u32,
+    sin_zero: [u8; 8],
+}
+
 extern "C" {
+    fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+    fn bind(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> i32;
+    fn close(fd: i32) -> i32;
     fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const c_void, optlen: u32) -> i32;
 }
 
@@ -209,19 +224,70 @@ fn parse(buf: &[u8], xid: u32, mac: [u8; 6]) -> Option<(u8, Lease)> {
 }
 
 fn make_socket(cfg: &Cfg) -> io::Result<UdpSocket> {
-    let s = UdpSocket::bind(("0.0.0.0", cfg.bind_port))?;
-    s.set_broadcast(true)?;
-    s.set_read_timeout(Some(Duration::from_secs(4)))?;
+    // Create raw UDP socket so SO_REUSEADDR and SO_BINDTODEVICE are applied
+    // BEFORE bind(0.0.0.0:68). This lets two udhcpc instances run concurrently
+    // on different interfaces (e.g. apcli0 5 GHz + apclii0 2.4 GHz).
+    let fd = unsafe { socket(AF_INET, SOCK_DGRAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let one: i32 = 1;
+    unsafe {
+        let _ = setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_REUSEADDR,
+            &one as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let _ = setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_BROADCAST,
+            &one as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
     if cfg.bind_device {
         let c = CString::new(cfg.iface.clone()).unwrap();
         let r = unsafe {
-            setsockopt(s.as_raw_fd(), SOL_SOCKET, SO_BINDTODEVICE,
-                       c.as_ptr() as *const c_void, (c.as_bytes().len() + 1) as u32)
+            setsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_BINDTODEVICE,
+                c.as_ptr() as *const c_void,
+                (c.as_bytes().len() + 1) as u32,
+            )
         };
         if r != 0 {
-            eprintln!("udhcpc: warn: SO_BINDTODEVICE({}): {}", cfg.iface, io::Error::last_os_error());
+            eprintln!(
+                "udhcpc: warn: SO_BINDTODEVICE({}): {}",
+                cfg.iface,
+                io::Error::last_os_error()
+            );
         }
     }
+    let sa = SockAddrIn {
+        sin_family: AF_INET as u16,
+        sin_port: cfg.bind_port.to_be(),
+        sin_addr: 0,
+        sin_zero: [0u8; 8],
+    };
+    let rc = unsafe {
+        bind(
+            fd,
+            &sa as *const SockAddrIn,
+            std::mem::size_of::<SockAddrIn>() as u32,
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        unsafe { close(fd) };
+        return Err(err);
+    }
+    let s = unsafe { UdpSocket::from_raw_fd(fd) };
+    s.set_broadcast(true)?;
+    s.set_read_timeout(Some(Duration::from_secs(4)))?;
     Ok(s)
 }
 

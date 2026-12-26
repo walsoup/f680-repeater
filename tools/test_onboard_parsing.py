@@ -8,12 +8,15 @@ prompt handling, and hardened output parsers in onboard.py.
 import unittest
 from onboard import (
     clean_cmd_output,
+    group_networks,
     parse_kernel_hex_address,
     parse_cg_readback,
     parse_module_info,
     parse_kernel_version,
     parse_df_free_kb,
     parse_ls_size,
+    parse_scan,
+    parse_site_survey_24g,
     parse_verify_kmem,
     parse_restore_status,
 )
@@ -283,6 +286,65 @@ class TestRestoreParsing(unittest.TestCase):
         ok, summary = parse_restore_status(restore_out, verify_out)
         self.assertFalse(ok)
         self.assertIn("missing STATUS: OK", summary)
+
+
+class TestDualBandScanParsing(unittest.TestCase):
+
+    def test_parse_site_survey_24g_extracts_networks(self):
+        raw = (
+            "wlan0     get_site_survey:\n"
+            "No  Ch  SSID                             BSSID               Security               Signal(%) W-Mode  ExtCH  NT WPS DPID\n"
+            "0   1   HomeWiFi                         aa:bb:cc:dd:ee:01   WPA2PSK/AES            82        11b/g/n NONE   In  NO\n"
+            "1   11  CampusWiFi                       aa:bb:cc:dd:ee:02   WPA2/AES               65        11b/g/n BELOW  In  NO\n"
+            "2   6   OpenCafe                         11:22:33:44:55:66   NONE                   40        11b/g/n NONE   In  NO\n"
+        )
+        rows = parse_site_survey_24g(raw)
+        self.assertEqual(len(rows), 3)
+
+        self.assertEqual(rows[0]["band"], "2.4G")
+        self.assertEqual(rows[0]["channel"], "1")
+        self.assertEqual(rows[0]["ssid"], "HomeWiFi")
+        self.assertEqual(rows[0]["bssid"], "aa:bb:cc:dd:ee:01")
+        self.assertEqual(rows[0]["security"], "WPA2PSK/AES")
+        self.assertEqual(rows[0]["signal"], "82%")
+
+        self.assertEqual(rows[1]["band"], "2.4G")
+        self.assertEqual(rows[1]["channel"], "11")
+        self.assertEqual(rows[1]["ssid"], "CampusWiFi")
+        self.assertEqual(rows[1]["bssid"], "aa:bb:cc:dd:ee:02")
+        self.assertEqual(rows[1]["security"], "WPA2/AES")
+        self.assertEqual(rows[1]["signal"], "65%")
+
+        self.assertEqual(rows[2]["security"], "NONE")
+        self.assertEqual(rows[2]["signal"], "40%")
+
+    def test_parse_scan_defaults_5g_band_and_groups_dual_band_separately(self):
+        # Fixed-width wlandiagcli scan 1 layout: ssid[0:35], bssid[35:60], sig[60:70], ch[70:80], sec[80:]
+        line1 = f"{'CampusWiFi':<35}{'aa:bb:cc:dd:ee:10':<25}{'-52':<10}{'36':<10}No Security"
+        line2 = f"{'CampusWiFi':<35}{'aa:bb:cc:dd:ee:11':<25}{'-68':<10}{'44':<10}No Security"
+        raw_5g = line1 + "\n" + line2 + "\n"
+        raw_24g = (
+            "No  Ch  SSID                             BSSID               Security               Signal(%) W-Mode  ExtCH  NT WPS DPID\n"
+            "0   11  CampusWiFi                       aa:bb:cc:dd:ee:02   WPA2/AES               65        11b/g/n BELOW  In  NO\n"
+            "1   6   CampusWiFi                       aa:bb:cc:dd:ee:03   WPA2/AES               41        11b/g/n BELOW  In  NO\n"
+        )
+        rows_5g = parse_scan(raw_5g, band="5G")
+        rows_24g = parse_site_survey_24g(raw_24g)
+        self.assertEqual(len(rows_5g), 2)
+        self.assertTrue(all(r["band"] == "5G" for r in rows_5g))
+
+        grouped = group_networks(rows_5g + rows_24g)
+        # Same SSID on 5 GHz and 2.4 GHz should appear as two distinct selectable band entries
+        self.assertEqual(len(grouped), 2)
+        bands = {g["band"]: g for g in grouped}
+        self.assertIn("5G", bands)
+        self.assertIn("2.4G", bands)
+        self.assertEqual(bands["5G"]["bssid"], "aa:bb:cc:dd:ee:10")
+        self.assertEqual(bands["2.4G"]["bssid"], "aa:bb:cc:dd:ee:02")
+
+    def test_verify_local_payload_checksums_passes(self):
+        from onboard import verify_local_payload_checksums
+        verify_local_payload_checksums()
 
 
 if __name__ == "__main__":

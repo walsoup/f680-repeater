@@ -4,6 +4,7 @@
 mod crypto;
 mod der;
 mod diameter;
+mod inject;
 mod kmem;
 mod transport;
 mod ttls;
@@ -14,9 +15,16 @@ use std::io::{self, Read};
 use std::process;
 
 use crypto::build_client_config;
+use inject::{IwprivPmkInjector, PmkInjector};
 use kmem::KmemDevice;
 use transport::{parse_mac, EapolTransport, MockSocketTransport, RawSocketTransport};
 use ttls::run_eap_ttls;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PmkInjectMode {
+    Kmem,
+    Iwpriv,
+}
 
 struct Config {
     iface: String,
@@ -35,6 +43,7 @@ struct Config {
     force_1970_clock: bool,
     tls12_only: bool,
     fragment_size: usize,
+    pmk_inject: PmkInjectMode,
 }
 
 impl Default for Config {
@@ -56,6 +65,7 @@ impl Default for Config {
             force_1970_clock: false,
             tls12_only: false,
             fragment_size: ttls::DEFAULT_CHUNK_SIZE,
+            pmk_inject: PmkInjectMode::Kmem,
         }
     }
 }
@@ -64,7 +74,7 @@ fn print_usage() {
     eprintln!(
         "Usage: eap_ttls [OPTIONS]\n\n\
         Options:\n  \
-          --iface <iface>          Network interface (default: apcli0)\n  \
+          --iface <iface>          Network interface (default: apcli0; use apclii0 for 2.4G)\n  \
           --bssid <MAC>            Access point BSSID (AA:BB:CC:DD:EE:FF)\n  \
           --identity <user@domain> Inner identity / username\n  \
           --password-file <path>   Password file path or '-' for stdin\n  \
@@ -73,6 +83,7 @@ fn print_usage() {
           --timeout <sec>          Authentication timeout in seconds (default: 30)\n  \
           --skip-jt-poke           Do not patch .text + 0x90230\n  \
           --verify-kmem            Diagnostic read-only inspection of mt7615 kmem\n  \
+          --pmk-inject <mode>      PMK injection: kmem (default, 5G mt7615) or iwpriv (2.4G apclii0)\n  \
           --mock-socket <path>     Offline mock Unix domain datagram socket\n  \
           --kmem-path <path>       Custom kmem file path (default: /dev/kmem)\n  \
           --modules-dir <path>     Custom module sections dir (default: /sys/module/mt7615_ap/sections)\n  \
@@ -118,6 +129,14 @@ fn parse_args() -> Result<Config, String> {
             }
             "--verify-kmem" => {
                 cfg.verify_kmem = true;
+            }
+            "--pmk-inject" => {
+                let s = args.next().ok_or("Missing value for --pmk-inject")?;
+                cfg.pmk_inject = match s.to_ascii_lowercase().as_str() {
+                    "kmem" => PmkInjectMode::Kmem,
+                    "iwpriv" => PmkInjectMode::Iwpriv,
+                    _ => return Err(format!("Invalid --pmk-inject '{}' (expected kmem or iwpriv)", s)),
+                };
             }
             "--mock-socket" => {
                 cfg.mock_socket = Some(args.next().ok_or("Missing value for --mock-socket")?);
@@ -239,19 +258,33 @@ fn main() {
         cfg.iface, bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]
     );
 
-    // 1. Open kmem and run pre-EAP prep (cg_hdswitch_on clear + jt0 jump table patch)
-    let kmem = match KmemDevice::open(&cfg.kmem_path, &cfg.modules_dir, false) {
-        Ok(k) => k,
-        Err(e) => {
-            eprintln!("Error: Cannot open kmem device: {}", e);
-            process::exit(1);
+    // 1. Prepare PMK injector (5G kmem path, or 2.4G iwpriv path without kmem/jt0)
+    let injector: Box<dyn PmkInjector> = match cfg.pmk_inject {
+        PmkInjectMode::Kmem => {
+            let kmem = match KmemDevice::open(&cfg.kmem_path, &cfg.modules_dir, false) {
+                Ok(k) => k,
+                Err(e) => {
+                    eprintln!("Error: Cannot open kmem device: {}", e);
+                    process::exit(1);
+                }
+            };
+            if let Err(e) = kmem.pre_eap_prep(cfg.skip_jt_poke) {
+                eprintln!("Error in pre-EAP prep: {}", e);
+                process::exit(1);
+            }
+            Box::new(kmem)
+        }
+        PmkInjectMode::Iwpriv => {
+            eprintln!("[eap_ttls] PMK injection mode: iwpriv (skipping /dev/kmem and pre-EAP prep)");
+            match IwprivPmkInjector::new(&cfg.iface) {
+                Ok(i) => Box::new(i),
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    process::exit(1);
+                }
+            }
         }
     };
-
-    if let Err(e) = kmem.pre_eap_prep(cfg.skip_jt_poke) {
-        eprintln!("Error in pre-EAP prep: {}", e);
-        process::exit(1);
-    }
 
     // 2. Build TLS ClientConfig
     let client_config = match build_client_config(cfg.ca_path.as_deref(), cfg.force_1970_clock, cfg.tls12_only) {
@@ -285,7 +318,7 @@ fn main() {
     // 4. Run EAP-TTLS state machine
     match run_eap_ttls(
         &mut *transport,
-        &kmem,
+        &*injector,
         client_config,
         &identity,
         &password,

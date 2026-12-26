@@ -1,0 +1,73 @@
+diff --git a/arch/arm/include/asm/uaccess.h b/arch/arm/include/asm/uaccess.h
+index 74b17d0..8674764 100644
+--- a/arch/arm/include/asm/uaccess.h
++++ b/arch/arm/include/asm/uaccess.h
+@@ -87,7 +87,7 @@ static inline void set_fs(mm_segment_t fs)
+ #define __range_ok(addr, size) ({ \
+ 	unsigned long flag, roksum; \
+ 	__chk_user_ptr(addr);	\
+-	__asm__("adds %1, %2, %3; sbcccs %1, %1, %0; movcc %0, #0" \
++	__asm__("adds %1, %2, %3; sbcscc %1, %1, %0; movcc %0, #0" \
+ 		: "=&r" (flag), "=&r" (roksum) \
+ 		: "r" (addr), "Ir" (size), "0" (current_thread_info()->addr_limit) \
+ 		: "cc"); \
+diff --git a/include/linux/netdevice.h b/include/linux/netdevice.h
+index 05b9a69..8c9ae1e 100644
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -1582,6 +1582,8 @@ struct net_device {
+ 	unsigned char		dma;
+ 
+ 	unsigned int		mtu;
++	/* ZTE F680 kernel ABI pad: type is at offset 0x150 (mainline 0x14c). */
++	unsigned char		zte_abi_pad0[4];
+ 	unsigned short		type;
+ 	unsigned short		hard_header_len;
+ 
+@@ -1751,6 +1753,8 @@ struct net_device {
+ #endif
+ 	struct phy_device *phydev;
+ 	struct lock_class_key *qdisc_tx_busylock;
++	/* ZTE F680 kernel ABI tail pad: netdev_priv() must resolve to dev+0x460. */
++	unsigned char		zte_abi_pad1[60];
+ };
+ #define to_net_dev(d) container_of(d, struct net_device, dev)
+ 
+diff --git a/include/linux/skbuff.h b/include/linux/skbuff.h
+index 6633b0c..990c44c 100644
+--- a/include/linux/skbuff.h
++++ b/include/linux/skbuff.h
+@@ -532,7 +532,11 @@ struct sk_buff {
+ 		struct rb_node	rbnode; /* used in netem & tcp stack */
+ 	};
+ 	struct sock		*sk;
++	/* ZTE F680 (ZXHN V6.0) kernel ABI pad: dev is at offset 0x18 (mainline 0x14). */
++	unsigned int		zte_abi_pad0;
+ 	struct net_device	*dev;
++	/* ZTE F680 kernel ABI pad: cb is at offset 0x20 (mainline 0x18). */
++	unsigned int		zte_abi_pad1;
+ 
+ 	/*
+ 	 * This is the control buffer. It is free to use for every
+@@ -660,6 +664,10 @@ struct sk_buff {
+ 	__u16			inner_network_header;
+ 	__u16			inner_mac_header;
+ 
++	/* ZTE F680 kernel ABI pad: protocol is at offset 0xbc (mainline 0x98),
++	 * plus 0x1c bytes of ZTE CSP per-skb metadata before protocol. */
++	unsigned char		zte_abi_pad2[28];
++
+ 	__be16			protocol;
+ 	__u16			transport_header;
+ 	__u16			network_header;
+@@ -669,6 +677,10 @@ struct sk_buff {
+ 	__u32			headers_end[0];
+ 	/* public: */
+ 
++	/* ZTE F680 kernel ABI pad: tail is at offset 0xd4 (mainline 0xa0),
++	 * including ZTE per-skb metadata (e.g. ESSID id at +0xca). */
++	unsigned char		zte_abi_pad3[16];
++
+ 	/* These elements must be at the end, see alloc_skb() for details.  */
+ 	sk_buff_data_t		tail;
+ 	sk_buff_data_t		end;
