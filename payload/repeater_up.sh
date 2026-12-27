@@ -308,11 +308,23 @@ bring_up_5g() {
         echo "auth=open ssid=$UP_SSID bssid=$UP_BSSID channel=$UP_CHANNEL"
     fi
 
+    # Disable any active/stuck apcli0 reconnect loop BEFORE scanning:
+    # mt7615_ap's wlandiagcli scan 1 often returns empty when ApCliEnable=1
+    # is retrying on a dead/hopped channel (e.g. after upstream DFS hop).
+    ifconfig apcli0 up 2>/dev/null
+    iwpriv apcli0 set ApCliEnable=0 2>/dev/null
+    sleep 1
+
     echo "scanning 5G for live channel and bssid (target_ssid=$UP_SSID target_bssid=$UP_BSSID) ..."
     SCAN_RES=$(scan_resolve)
     if [ -z "$SCAN_RES" ]; then
         echo "scan did not match target; retrying after 2s"
         sleep 2
+        SCAN_RES=$(scan_resolve)
+    fi
+    if [ -z "$SCAN_RES" ]; then
+        echo "scan still empty; retrying after 4s"
+        sleep 4
         SCAN_RES=$(scan_resolve)
     fi
 
@@ -322,10 +334,20 @@ bring_up_5g() {
         echo "scan resolved: bssid=$RESOLVED_BSSID channel=$RESOLVED_CH"
         BSSID="$RESOLVED_BSSID"
         CH="$RESOLVED_CH"
+        echo "$BSSID $CH" > /userconfig/last_5g_scan 2>/dev/null
     else
-        echo "scan found nothing; falling back to saved bssid=$UP_BSSID channel=$UP_CHANNEL"
-        BSSID="$UP_BSSID"
-        CH="$UP_CHANNEL"
+        SAVED_SCAN=$(cat /userconfig/last_5g_scan 2>/dev/null)
+        SAVED_BSSID=$(echo "$SAVED_SCAN" | awk '{print $1}')
+        SAVED_CH=$(echo "$SAVED_SCAN" | awk '{print $2}')
+        if [ -n "$SAVED_BSSID" ] && [ -n "$SAVED_CH" ] && [ "$SAVED_CH" -gt 14 ] 2>/dev/null; then
+            echo "scan found nothing; falling back to last live bssid=$SAVED_BSSID channel=$SAVED_CH"
+            BSSID="$SAVED_BSSID"
+            CH="$SAVED_CH"
+        else
+            echo "scan found nothing; falling back to saved bssid=$UP_BSSID channel=$UP_CHANNEL"
+            BSSID="$UP_BSSID"
+            CH="$UP_CHANNEL"
+        fi
     fi
 
     if [ -z "$CH" ] || [ "$CH" -le 14 ] 2>/dev/null; then
@@ -586,6 +608,10 @@ bring_up_24g() {
         echo "[2.4G] auth=open ssid=$C24_SSID bssid=$C24_BSSID channel=$C24_CHANNEL"
     fi
 
+    ifconfig apclii0 up 2>/dev/null
+    iwpriv apclii0 set ApCliEnable=0 2>/dev/null
+    sleep 1
+
     echo "[2.4G] scanning 2.4G for live channel and bssid (target_ssid=$C24_SSID target_bssid=$C24_BSSID) ..."
     SCAN24=$(scan_resolve_24g)
     if [ -z "$SCAN24" ]; then
@@ -597,10 +623,20 @@ bring_up_24g() {
         BSSID24=$(echo "$SCAN24" | awk '{print $1}')
         CH24=$(echo "$SCAN24" | awk '{print $2}')
         echo "[2.4G] scan resolved: bssid=$BSSID24 channel=$CH24"
+        echo "$BSSID24 $CH24" > /userconfig/last_24g_scan 2>/dev/null
     else
-        echo "[2.4G] scan found nothing; falling back to saved bssid=$C24_BSSID channel=$C24_CHANNEL"
-        BSSID24="$C24_BSSID"
-        CH24="$C24_CHANNEL"
+        SAVED24=$(cat /userconfig/last_24g_scan 2>/dev/null)
+        SB24=$(echo "$SAVED24" | awk '{print $1}')
+        SC24=$(echo "$SAVED24" | awk '{print $2}')
+        if [ -n "$SB24" ] && [ -n "$SC24" ] && [ "$SC24" -le 14 ] 2>/dev/null; then
+            echo "[2.4G] scan found nothing; falling back to last live bssid=$SB24 channel=$SC24"
+            BSSID24="$SB24"
+            CH24="$SC24"
+        else
+            echo "[2.4G] scan found nothing; falling back to saved bssid=$C24_BSSID channel=$C24_CHANNEL"
+            BSSID24="$C24_BSSID"
+            CH24="$C24_CHANNEL"
+        fi
     fi
     if [ -z "$CH24" ] || [ "$CH24" -gt 14 ] 2>/dev/null; then
         echo "[2.4G] target 2.4G channel unresolved (ch='$CH24')"
