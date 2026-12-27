@@ -1,10 +1,18 @@
 # Copy this to /userconfig/upstream.conf and fill in your Wi-Fi.
 # chmod 600 /userconfig/upstream.conf
 #
-# Leave UP_BSSID and UP_CHANNEL empty for 5 GHz auto-discovery.
-# Set them if the scan is unreliable or there are multiple BSSIDs.
+# UP_BAND controls which upstream radio(s) to use:
+#   '5g'   - 5 GHz client only (apcli0, stock mt7615_ap; default if omitted)
+#   '2.4g' - 2.4 GHz client only (apclii0, requires custom mt7603e_ap.ko)
+#   'auto' - try 5 GHz first, automatically fall back to 2.4 GHz if unavailable
+#   'both' - simultaneous dual-uplink (5 GHz apcli0 + 2.4 GHz apclii0 ECMP/failover)
+#            Tip: use a VPN or --ss Shadowsocks with 'both' so sessions do not see
+#            your public/NAT IP change across uplinks.
+#
+# Leave UP_BSSID and UP_CHANNEL empty for live scan auto-discovery.
 # Leave UP_PSK='' to join an Open / captive-portal AP (no WPA2 key).
 
+UP_BAND='5g'
 UP_SSID='YourDormWiFi'
 UP_PSK='YourWPA2Password'
 UP_BSSID=''
@@ -18,6 +26,21 @@ UP_CHANNEL=''
 # UP_EAP_ANON_ID=''
 # UP_EAP_CA='/userconfig/eap_ca.pem'
 # UP_EAP_TLS12_ONLY='0'
+
+# Optional second network for UP_BAND='both' (2.4 GHz apclii0):
+# Leave UP24_SSID empty to connect BOTH radios to the same UP_SSID/credentials above.
+# Set UP24_* to connect 2.4 GHz to a completely different Wi-Fi network at the same time.
+# UP24_SSID=''
+# UP24_AUTH='wpa2-psk'     # 'wpa2-psk', 'open', or 'wpa2-eap' (password in /userconfig/eap_pass_24g)
+# UP24_PSK=''
+# UP24_BSSID=''
+# UP24_CHANNEL=''
+# UP24_EAP_IDENTITY=''
+# UP24_EAP_ANON_ID=''
+# UP24_EAP_CA=''
+# UP24_EAP_TLS12_ONLY='0'
+# UP_WEIGHT_5G='1'         # ECMP multipath weight for apcli0 (5 GHz)
+# UP_WEIGHT_24G='1'        # ECMP multipath weight for apclii0 (2.4 GHz)
 
 # Optional Transparent Shadowsocks TCP Gateway + MTU=1438 TCPMSS clamping:
 # Password lives separately in /userconfig/ss_pass (chmod 600).
@@ -33,5 +56,3 @@ UP_CHANNEL=''
 # KCP_PORT='4000'
 # KCP_DS='4'
 # KCP_PS='2'
-
-

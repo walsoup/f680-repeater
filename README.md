@@ -1,101 +1,136 @@
-# F680 Wi-Fi repeater
+# F680 Wi-Fi Repeater
 
-Turn a stock ZTE ZXHN F680 (firmware `ZTEGF680606MA`) into a standalone routed NAT Wi-Fi repeater. Its 5 GHz radio joins an upstream Wi-Fi network as a client, and its 2.4 GHz AP and Ethernet ports share that connection with local devices. No Ethernet backhaul, no EasyMesh, and no serial console.
+Turn a spare **ZTE ZXHN F680** router into a standalone Wi-Fi repeater — no Ethernet cable to your main router, no EasyMesh, and no hardware modding required.
 
-> **Tested on:** ZTE ZXHN F680 V6.0 (`ZTEGF680V60`), firmware `ZTEGF680606MA`, Linux 4.1.25 (MT7615E + MT7603E).
-> Use only on hardware you own. No vendor firmware binaries are distributed here. Read [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) before touching anything persistent.
+It connects your F680 to any **5 GHz** or **2.4 GHz** Wi-Fi (including home WPA2, open/captive-portal, and university/eduroam WPA2-Enterprise), or even **two Wi-Fi networks at the same time** (5 GHz + 2.4 GHz) for automatic failover and extra aggregate speed, then shares the connection over the F680's own Wi-Fi and Ethernet ports.
+
+> **Tested on:** ZTE ZXHN F680 V6.0 (`ZTEGF680V60`), firmware `ZTEGF680606MA`.
+> Use only on hardware you own. Everything needed is bundled (no proprietary ZTE firmware dumps are distributed — the 2.4 GHz driver is compiled from open-source GPL MediaTek C source + patches in `research/mt7603_24g/patches/`).
 
 ![Simulated run: onboard the F680 (connect, pick upstream AP, apply config), then the AP to F680 to laptop repeater link.](docs/demo.gif)
 
-## Requirements
+## What you need
 
-- A ZTE F680 on firmware `ZTEGF680606MA` (other builds need their `mt7615_ap` `.bss` offset verified first).
-- An upstream **5 GHz** Wi-Fi network (WPA2-PSK, Open, or WPA2-Enterprise). A 2.4 GHz upstream will not work because stock `mt7603e_ap.ko` has no client (`apcli`) support.
-- A laptop with Python 3 connected to the F680 over 2.4 GHz Wi-Fi or a LAN port.
-- **Non-overlapping subnets:** the F680's LAN subnet cannot match your upstream network. If your main Wi-Fi uses `192.168.1.0/24`, move the F680 to another subnet (like `192.168.12.1`) first.
+- A **ZTE F680** router (stock firmware `ZTEGF680606MA`).
+- A **laptop or PC with Python 3** connected to the F680 (over its Wi-Fi or an Ethernet cable).
+- The Wi-Fi name and password (or university login) you want to repeat.
+- **Different router IP than your main Wi-Fi:** if your main Wi-Fi uses `192.168.1.x` *and* your F680 is also `192.168.1.1`, change the F680's LAN IP to something else (like `192.168.12.1`) first. *(Campus/ISP networks using `10.x` or `100.x` don't conflict with `192.168.1.1`.)*
 
 <details>
-<summary>How to change the F680 LAN IP</summary>
+<summary>How to change the F680's IP address (only needed if both networks use 192.168.1.x)</summary>
 
-1. Open the F680 web UI (usually `http://192.168.1.1` or `http://192.168.11.1`).
+1. Open the F680 web page in your browser (usually `http://192.168.1.1` or `http://192.168.11.1`).
 2. Go to **Local Network** (or **Network**) > **LAN** > **IPv4**.
-3. Set the IPv4 address (for example `192.168.12.1`), update the DHCP pool to match (`192.168.12.100` to `192.168.12.200`), and click **Apply**.
+3. Change the IP address to `192.168.12.1` and the DHCP range to `192.168.12.100` – `192.168.12.200`, then click **Apply**.
 
 > [!IMPORTANT]
-> Never change `br0`'s IP with `ifconfig br0 <ip>` over telnet. `cspd`/`httpd` validate against the config database and will return `400 Bad Request` in the web UI. Always use the web UI or `sendcmd 1 DB set IPv4Address 0 IPAddress <ip>`.
+> Always change the LAN IP from the web page (or `sendcmd 1 DB set IPv4Address 0 IPAddress <ip>`), never via `ifconfig br0` over telnet.
 
 </details>
 
-## Setup
+## Quick Setup (3 steps)
 
-1. Clone the repo:
+1. **Download this repo:**
 
    ```bash
    git clone https://github.com/walsoup/f680-repeater.git
    cd f680-repeater
    ```
 
-2. Connect your laptop to the F680's 2.4 GHz Wi-Fi or LAN port and check its gateway IP (`ipconfig` on Windows, `ip route | grep default` on Linux, `route -n get default | grep gateway` on macOS; usually `192.168.1.1` or `192.168.11.1`).
-3. Run the onboarding script with `--ip`:
+2. **Connect your laptop to the F680** (via its Wi-Fi or a LAN port).
+
+3. **Run the setup script:**
 
    ```bash
-   ./start-repeater.sh --ip <ROUTER_IP>    # Linux/macOS
-   start-repeater.bat --ip <ROUTER_IP>     # Windows
+   ./start-repeater.sh              # Linux / macOS
+   start-repeater.bat               # Windows
    ```
 
-   (`--ip` defaults to `192.168.12.1` if omitted.)
+   *(Using university / eduroam Wi-Fi? Add `--enterprise`: `./start-repeater.sh --enterprise`)*
 
-4. Follow the prompts: press Enter at the GPON serial prompt to try known ZTE factory keys first (or enter the `ZTEG...` serial from the bottom sticker as a fallback), pick your 5 GHz SSID from the scan list, and enter its password.
-5. Once the script finishes and passes its HTTP check, connect any client to the F680's 2.4 GHz Wi-Fi or LAN ports.
+4. **Follow the on-screen prompts:**
+   - The script automatically finds your F680 (pass `--ip 192.168.x.1` only if auto-detect misses it).
+   - **First run only:** it asks if you want to enable **2.4 GHz + Dual-Wi-Fi support** (requires one quick, safe reboot — if anything ever goes wrong, unplugging and replugging the router returns it straight to stock). Answer `n` if you only want instant 5 GHz with no reboot.
+   - Pick a Wi-Fi number from the list (e.g. `1`), or pick **two** numbers (e.g. `1,4`) to connect to **both** a 5 GHz and a 2.4 GHz network at once.
+   - Type the Wi-Fi password (or university username/password) and wait ~40 seconds.
 
-If anything fails mid-run, `start-repeater` prints the likely cause and a redacted Markdown diagnostic report (credentials, MACs, emails, and public IPs stripped) for issues.
+5. **Done!** Once it prints the HTTP check succeeded, any phone, laptop, or console connected to your F680 has internet.
 
-**Other flags:** `--persist`, `--restore`, `--scan-only`, `--serve-only`, `--factory-pass`, and `--enterprise`. Non-interactive runs accept `--ssid`, `--bssid`, `--channel`, `--psk`, and `--serial`.
+If anything goes wrong, the script explains why and prints a sanitized diagnostic report (passwords, MACs, and emails stripped) you can paste into an issue.
 
 <details>
-<summary>WPA2-Enterprise (eduroam / 802.1X)</summary>
+<summary>Connecting to 2.4 GHz, Auto-Fallback, or Two Wi-Fi Networks at Once (--band)</summary>
 
-Supports EAP-TTLS with PAP inner auth via a static soft-float ARM binary (`eap_ttls`) that runs the TLS tunnel on the router and injects the derived PMK into `mt7615_ap`. (This took longer to crack than the main repeater function.)
+By default (no `--band`), the script scans **both** 5 GHz and 2.4 GHz and lets you pick one or two networks interactively. You can also choose a mode directly:
 
 ```bash
-./start-repeater.sh --ip <ROUTER_IP> --enterprise
+# 5 GHz only (fastest single band)
+./start-repeater.sh --band 5g
+
+# 2.4 GHz only (better range through walls; leaves the F680's 5 GHz Wi-Fi free for your devices)
+./start-repeater.sh --band 2.4g
+
+# Auto (prefers 5 GHz, automatically falls back to 2.4 GHz if 5 GHz drops)
+./start-repeater.sh --band auto
+
+# Dual-uplink: connect to BOTH a 5 GHz and a 2.4 GHz Wi-Fi at the same time
+./start-repeater.sh --band both
+# Optional: favor 5 GHz 75/25 instead of 50/50
+./start-repeater.sh --band both --weight-5g 3 --weight-24g 1
 ```
 
-Optional flags: `--eap-identity`, `--eap-password`, `--eap-anon-identity`, `--eap-ca`, `--tls12-only`. Passwords are read via `getpass` and uploaded to `/userconfig/eap_pass` (mode `600`) over a one-time HTTP token.
+> **Tip for `--band both`:** Because your router gets two separate upstream IP addresses (one per Wi-Fi band), **use a VPN** on your device (or `--ss` Shadowsocks on the router) so websites and games don't see your IP change between connections. With a VPN or multi-connection downloads, dual-uplink helps bypass per-connection throttling, smooths out unstable networks, and can combine two uplinks for higher total speed.
 
-`--enterprise` also loads `f680_rsn_patch.ko` (<2 KB) to patch three verified `.text` offsets in `mt7615_ap.ko` (`0x90e08`, `0x4b91c`, `0x11ca54`) for RSN/PMF compatibility, then unloads immediately. It stays in RAM only and aborts without writing on any instruction mismatch.
+Full technical details and optional from-source driver rebuild steps: [`docs/MT7603E_24GHZ_AND_DUAL_UPLINK.md`](docs/MT7603E_24GHZ_AND_DUAL_UPLINK.md).
 
 </details>
 
-## After a reboot
+<details>
+<summary>University / WPA2-Enterprise Wi-Fi (eduroam / 802.1X)</summary>
 
-Every runtime file stays in `/userconfig`. Without the boot hook, the F680's local Wi-Fi and web UI come back normally, while `apcli0` and NAT stay off until you run:
-
-```bash
-./start-repeater.sh --ip <ROUTER_IP> --restore
-```
-
-(Or `sh /userconfig/restore_after_boot.sh` if you already have a root shell.)
-
-**Automatic boot persistence:** Surviving cold reboots with no laptop works via `/etc/rcS.d/S99autorun` placed in the JFFS2 tail on bank 0 (outside U-Boot's `0x1500000` CRC32/RSA-verified prefix). Install and verify it on an onboarded router with:
+Supports **EAP-TTLS with PAP** inner authentication directly on the router:
 
 ```bash
-./start-repeater.sh --ip <ROUTER_IP> --persist
+./start-repeater.sh --enterprise
 ```
 
-Or add `--persist` to the onboarding command to install it in the same run:
+Optional flags: `--eap-identity`, `--eap-password`, `--eap-anon-identity`, `--eap-ca`, `--tls12-only` (and `*2` variants for a second network in `--band both`). Passwords are read securely and uploaded to `/userconfig/eap_pass` (mode `600`) over a one-time local HTTP token.
+
+</details>
+
+<details>
+<summary>All CLI flags (scripting, Shadowsocks, KCPtun)</summary>
+
+- **Band & dual-uplink:** `--band {5g,2.4g,auto,both}`, `--ssid2`, `--bssid2`, `--channel2`, `--psk2`, `--enterprise2`, `--weight-5g`, `--weight-24g`, `--driver-ko`
+- **Non-interactive:** `--ip`, `--ssid`, `--bssid`, `--channel`, `--psk`, `--serial`, `--factory-pass`
+- **Maintenance:** `--persist` (auto-start after power-cycles), `--restore` (re-enable repeater after reboot), `--scan-only`
+- **Built-in proxy/FEC:** `--ss` (Shadowsocks), `--kcp` (KCPtun Reed-Solomon FEC) — see [`docs/SHADOWSOCKS_AND_MTU.md`](docs/SHADOWSOCKS_AND_MTU.md)
+
+</details>
+
+## Surviving power-cycles (Auto-start on boot)
+
+If you unplug the router without boot persistence installed, your F680 comes back normally and you can re-enable the repeater with:
 
 ```bash
-./start-repeater.sh --ip <ROUTER_IP> --enterprise --persist
+./start-repeater.sh --restore
 ```
 
-The `--persist` flow validates both firmware banks, backs up raw rootfs to `field_logs/`, uses bank 1 fallback with `payload/flashblock` to restore the one touched verified eraseblock, and verifies automatic bring-up across two automatic reboots (~3–5 min; keep the laptop on the F680 LAN/Wi-Fi, Ethernet preferred). Re-running it is idempotent and only verifies. Read [`docs/BOOT_PERSISTENCE.md`](docs/BOOT_PERSISTENCE.md) and [`docs/BOOT_PERSISTENCE_RE.md`](docs/BOOT_PERSISTENCE_RE.md) for details.
+To make the F680 **reconnect automatically every time it powers on** (no laptop needed), add `--persist` when running setup, or run it once afterwards:
 
-## How it works
+```bash
+./start-repeater.sh --persist
+```
 
-Stock `mt7615_ap.ko` sends incoming `apcli0` frames into an IDM hardware-forward path (`idm0`) whenever `cg_hdswitch_on` (`/sys/module/mt7615_ap/sections/.bss + 0xf1c`) is `1`, so Linux never sees them. `/userconfig/kmemtool` zeroes that byte via `/dev/kmem` so `RtmpOsPktRcvHandle` falls through to `netif_rx`. From there `repeater_up.sh` pins the 5 GHz IRQ (`wlan4`) to CPU1, associates `apcli0` as a 3-address client, pulls a lease with a static Rust `udhcpc`, and sets up `MASQUERADE` NAT while leaving `br0`, `wlan0`, and `cspd` alone.
+This backs up your router's firmware to `field_logs/`, safely installs the tiny startup hook outside the signed firmware region, and verifies automatic boot across two automatic reboots (~3–5 minutes; stay connected to the F680 while it runs). Details: [`docs/BOOT_PERSISTENCE.md`](docs/BOOT_PERSISTENCE.md).
+
+## How it works (for tinkerers & OpenWrt porters)
+
+Stock `mt7615_ap.ko` sends incoming `apcli0` frames into an IDM hardware-forward path (`idm0`) whenever `cg_hdswitch_on` (`/sys/module/mt7615_ap/sections/.bss + 0xf1c`) is `1`, so Linux never sees them. `/userconfig/kmemtool` zeroes that byte via `/dev/kmem` so `RtmpOsPktRcvHandle` falls through to `netif_rx`. From there `repeater_up.sh` pins the 5 GHz IRQ (`wlan4`) to CPU1, associates `apcli0` (and/or `apclii0` via the bundled source-patched `mt7603e_ap.ko`), pulls DHCP leases with a static Rust `udhcpc`, and sets up `MASQUERADE` NAT + auto-reconnect watchdog while leaving `br0` and `cspd` alone.
 
 - [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md): bring-up flow and manual install steps
+- [`docs/MT7603E_24GHZ_AND_DUAL_UPLINK.md`](docs/MT7603E_24GHZ_AND_DUAL_UPLINK.md): 2.4 GHz APCLI, in-source EAP-TTLS, dead-man-switch driver persistence, and simultaneous dual-uplink routing
+- [`docs/OPENWRT_HARDWARE_NOTES.md`](docs/OPENWRT_HARDWARE_NOTES.md): ZX279128 SoC map, PCIe/DMA errata, Linux 4.1.25 ABI, flash/U-Boot notes, and full "what was tried and failed" reference for OpenWrt porting
 - [`docs/TECHNICAL_REPORT.md`](docs/TECHNICAL_REPORT.md): root cause, disassembly, and packet captures
 - [`docs/BOOT_PERSISTENCE.md`](docs/BOOT_PERSISTENCE.md) and [`docs/BOOT_PERSISTENCE_RE.md`](docs/BOOT_PERSISTENCE_RE.md): dual-bank verification and JFFS2 tail persistence
 - [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md): hardware quirks (bogus `apcli0` drop counter, fixed MAC, firmware offsets)

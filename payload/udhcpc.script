@@ -1,14 +1,27 @@
 #!/bin/sh
-# /userconfig/udhcpc.script -- udhcpc lease applier for apcli0.
+# /userconfig/udhcpc.script -- dual-band udhcpc lease applier for apcli0 (5G) and apclii0 (2.4G).
 # $1 = bound|renew|deconfig
 # Env: interface ip prefix subnet router dns broadcast lease serverid
 
+[ -n "$interface" ] || interface=apcli0
+
+if [ "$interface" = "apclii0" ]; then
+    LEASE_FILE=/userconfig/last_lease_24g
+    OK_FILE=/userconfig/lease_ok_24g
+    RT_TABLE=102
+else
+    LEASE_FILE=/userconfig/last_lease
+    OK_FILE=/userconfig/lease_ok
+    RT_TABLE=101
+fi
+
 if [ "$1" = "deconfig" ]; then
     ip addr flush dev "$interface" 2>/dev/null
+    ip route flush table "$RT_TABLE" 2>/dev/null
+    while ip rule del prio "$RT_TABLE" 2>/dev/null; do :; done
     exit 0
 fi
 
-[ -n "$interface" ] || interface=apcli0
 [ -n "$ip" ] || exit 1
 [ -n "$prefix" ] || prefix=24
 
@@ -19,16 +32,65 @@ else
     ip addr add "$ip/$prefix" dev "$interface"
 fi
 
+# Per-interface source policy routing table (enables simultaneous dual-uplink
+# and clean per-interface health checks). Only replace prio $RT_TABLE so
+# dual-uplink fwmark rules (prio 111/112) stay intact across DHCP renewals.
 if [ -n "$router" ]; then
-    ip route replace default via "$router" dev "$interface"
+    while ip rule del prio "$RT_TABLE" 2>/dev/null; do :; done
+    LAN_NET=$(ip -4 route show dev br0 2>/dev/null | awk '/proto kernel/ {print $1; exit}')
+    LAN_IP=$(ifconfig br0 2>/dev/null | awk '/inet addr/ {print $2}' | sed 's/addr://')
+    [ -n "$LAN_NET" ] && [ -n "$LAN_IP" ] && ip route replace "$LAN_NET" dev br0 src "$LAN_IP" table "$RT_TABLE" 2>/dev/null
+    ip route replace default via "$router" dev "$interface" src "$ip" table "$RT_TABLE" 2>/dev/null
+    ip rule add from "$ip/32" table "$RT_TABLE" priority "$RT_TABLE" 2>/dev/null
 fi
 
 # Remember the lease for the next boot (last-lease/unicast renewal).
-echo "LAST_IP=\"$ip\"" > /userconfig/last_lease
-echo "LAST_PREFIX=\"$prefix\"" >> /userconfig/last_lease
-echo "LAST_GATEWAY=\"$router\"" >> /userconfig/last_lease
-echo "LAST_BROADCAST=\"$broadcast\"" >> /userconfig/last_lease
-chmod 600 /userconfig/last_lease
+{
+    echo "LAST_IP=\"$ip\""
+    echo "LAST_PREFIX=\"$prefix\""
+    echo "LAST_GATEWAY=\"$router\""
+    echo "LAST_BROADCAST=\"$broadcast\""
+    echo "LAST_DNS=\"$dns\""
+} > "$LEASE_FILE"
+chmod 600 "$LEASE_FILE"
+
+# Determine whether we are in simultaneous dual-uplink mode.
+UP_BAND=""
+UP_WEIGHT_5G=""
+UP_WEIGHT_24G=""
+[ -f /userconfig/upstream.conf ] && . /userconfig/upstream.conf 2>/dev/null
+
+apply_main_route() {
+    if [ "$UP_BAND" = "both" ]; then
+        IP5=$(ifconfig apcli0 2>/dev/null | awk '/inet addr/ {print $2}' | sed 's/addr://')
+        IP24=$(ifconfig apclii0 2>/dev/null | awk '/inet addr/ {print $2}' | sed 's/addr://')
+        GW5=""
+        GW24=""
+        if [ -n "$IP5" ] && [ -f /userconfig/last_lease ]; then
+            GW5=$(awk -F'"' '/^LAST_GATEWAY=/{print $2; exit}' /userconfig/last_lease 2>/dev/null)
+        fi
+        if [ -n "$IP24" ] && [ -f /userconfig/last_lease_24g ]; then
+            GW24=$(awk -F'"' '/^LAST_GATEWAY=/{print $2; exit}' /userconfig/last_lease_24g 2>/dev/null)
+        fi
+        # Keep a single primary default route in `main` (Linux 4.1.25 `nexthop`
+        # ECMP is per-packet round-robin and breaks NATed flows). Dual-uplink
+        # traffic splitting is handled via deterministic fwmarks in F680_DUAL.
+        if [ -n "$GW5" ]; then
+            ip route replace default via "$GW5" dev apcli0
+            return
+        elif [ -n "$GW24" ]; then
+            ip route replace default via "$GW24" dev apclii0
+            return
+        fi
+    fi
+    if [ -n "$router" ]; then
+        ip route replace default via "$router" dev "$interface"
+    fi
+}
+
+if [ "$F680_SKIP_MAIN_ROUTE" != "1" ]; then
+    apply_main_route
+fi
 
 # Feed the upstream DNS to dnsmasq / the router resolver.
 if [ -n "$dns" ]; then
@@ -65,5 +127,5 @@ if [ -n "$dns" ]; then
     fi
 fi
 
-: > /userconfig/lease_ok
+: > "$OK_FILE"
 exit 0

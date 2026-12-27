@@ -10,14 +10,14 @@ use rustls_pki_types::ServerName;
 
 use crate::crypto::derive_pmk;
 use crate::diameter::build_pap_avps;
-use crate::kmem::KmemDevice;
+use crate::inject::PmkInjector;
 use crate::transport::EapolTransport;
 
 pub const DEFAULT_CHUNK_SIZE: usize = 1000;
 
 pub fn run_eap_ttls<T: EapolTransport + ?Sized>(
     transport: &mut T,
-    kmem: &KmemDevice,
+    pmk_injector: &dyn PmkInjector,
     client_config: Arc<ClientConfig>,
     identity: &str,
     password: &str,
@@ -234,6 +234,13 @@ pub fn run_eap_ttls<T: EapolTransport + ?Sized>(
                                 let pmk = derive_pmk(tls_conn)?;
                                 eprintln!("[ttls] Derived 32-byte PMK: {:02x?}...", &pmk[..8]);
 
+                                // Inject PMK immediately after TLS handshake, before sending
+                                // PAP credentials or waiting for EAP-Success. The 2.4G driver
+                                // drops early Msg1 until PmkReady, so the AP retransmits after
+                                // this succeeds.
+                                eprintln!("[ttls] Injecting PMK immediately via {} injector...", pmk_injector.mode_name());
+                                pmk_injector.deliver_pmk(&pmk)?;
+
                                 // Build inner PAP AVPs
                                 let pap_avps = build_pap_avps(identity, password);
                                 tls_conn.writer().write_all(&pap_avps)
@@ -253,10 +260,6 @@ pub fn run_eap_ttls<T: EapolTransport + ?Sized>(
                                     &mut last_sent_response,
                                     chunk_size,
                                 )?;
-
-                                // Injects PMK into /dev/kmem IMMEDIATELY before waiting for EAP-Success!
-                                eprintln!("[ttls] Injecting PMK into /dev/kmem immediately...");
-                                kmem.inject_pmk(&pmk)?;
 
                                 authenticated = true;
                             } else {

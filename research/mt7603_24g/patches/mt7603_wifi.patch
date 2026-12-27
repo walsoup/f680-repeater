@@ -1,0 +1,983 @@
+diff --git a/ap/ap_apcli.c b/ap/ap_apcli.c
+index 7b96611..08736c3 100644
+--- a/ap/ap_apcli.c
++++ b/ap/ap_apcli.c
+@@ -538,6 +538,7 @@ GetEncryptType(pAd->ApCfg.ApCliTab[ifIndex].wdev.WepStatus)));
+ 		}
+ 		
+ 		pApCliEntry = &pAd->ApCfg.ApCliTab[ifIndex];
++		pApCliEntry->PmkReady = FALSE;
+ 		if ((pApCliEntry != NULL) && (pApCliEntry->Valid)
+ #ifdef MAC_REPEATER_SUPPORT
+ 			 && (CliIdx == 0xFF)
+@@ -1271,6 +1272,7 @@ VOID ApCliLinkDown(RTMP_ADAPTER *pAd, UCHAR ifIndex)
+ #endif /* MAC_REPEATER_SUPPORT */
+ 	{
+ 		pApCliEntry->Valid = FALSE;	/* This link doesn't associated with any remote-AP */
++		pApCliEntry->PmkReady = FALSE;
+ 		pApCliEntry->wdev.allow_data_tx = FALSE;
+ 		pApCliEntry->wdev.PortSecured = WPA_802_1X_PORT_NOT_SECURED;
+ #ifdef WH_EZ_SETUP
+@@ -2212,8 +2214,18 @@ INT ApCliAllowToSendPacket(
+ 			apcli_peer_entry = &pAd->MacTab.tr_entry[apcli_entry->MacTabWCID];
+ 			if (apcli_peer_entry &&
+ 				(apcli_peer_entry->PortSecured != WPA_802_1X_PORT_SECURED)) {
+-				DBGPRINT(RT_DEBUG_ERROR, ("apcli peer entry port not secure, drop os packets!!!\n"));
+-				return FALSE;
++				/* Allow EAPOL (802.1X/EAP-TTLS) frames before port secured. */
++				PUCHAR pSrcBufVA = NULL;
++				PACKET_INFO PacketInfo;
++				UINT SrcBufLen = 0;
++
++				RTMP_QueryPacketInfo(pPacket, &PacketInfo, &pSrcBufVA, &SrcBufLen);
++				if (!((pSrcBufVA != NULL) && (SrcBufLen >= LENGTH_802_3) &&
++				      (pSrcBufVA[12] == 0x88) && (pSrcBufVA[13] == 0x8e)))
++				{
++					DBGPRINT(RT_DEBUG_ERROR, ("apcli peer entry port not secure, drop os packets!!!\n"));
++					return FALSE;
++				}
+ 			}
+ 
+ #ifdef MAC_REPEATER_SUPPORT
+@@ -2356,6 +2368,11 @@ BOOLEAN ApCliValidateRSNIE(
+ 	RSN_CAPABILITIES *pRSN_Cap = NULL;
+ #endif
+ #endif
++#ifdef APCLI_DOT11W_PMF_SUPPORT
++#ifdef DOT11W_PMF_SUPPORT
++	BOOLEAN peer_sha256 = FALSE;
++#endif
++#endif
+ 
+ #if defined(APCLI_OWE_SUPPORT) || defined(APCLI_SAE_SUPPORT)
+ 	pApCliEntry = &pAd->ApCfg.ApCliTab[idx];
+@@ -2680,16 +2697,19 @@ BOOLEAN ApCliValidateRSNIE(
+ 					switch (*pTmp)
+ 					{
+ 						case 1:
+-							/* WPA2-enterprise */
++						case 5:
++							/* WPA2-enterprise / 802.1X-SHA256 */
+ 							TmpAuthMode = Ndis802_11AuthModeWPA2;
+-							break;
+-						case 2:
+ #ifdef APCLI_DOT11W_PMF_SUPPORT
+ #ifdef DOT11W_PMF_SUPPORT
++							if (*pTmp == 5)
++								peer_sha256 = TRUE;
++#endif
++#endif
++							break;
++						case 2:
+ 						case 6:
+-#endif /* DOT11W_PMF_SUPPORT */
+-#endif /* APCLI_DOT11W_PMF_SUPPORT */
+-							/* WPA2-personal */
++							/* WPA2-personal / PSK-SHA256 */
+ 							TmpAuthMode = Ndis802_11AuthModeWPA2PSK;
+ 							break;
+ #ifdef APCLI_SAE_SUPPORT
+@@ -2757,6 +2777,12 @@ BOOLEAN ApCliValidateRSNIE(
+ 	/* 2. Validate this RSNIE with mine */
+ 	pApCliEntry = &pAd->ApCfg.ApCliTab[idx];
+ 	wdev = &pApCliEntry->wdev;
++#ifdef APCLI_DOT11W_PMF_SUPPORT
++#ifdef DOT11W_PMF_SUPPORT
++	if (peer_sha256)
++		pApCliEntry->MlmeAux.IsSupportSHA256KeyDerivation = TRUE;
++#endif
++#endif
+ 
+ 	/* Peer AP doesn't include WPA/WPA2 capable */
+ 	if (Sanity == 0)
+@@ -4373,6 +4399,9 @@ INT Set_ApCliPMFMFPC_Proc(
+ 		pAd->ApCfg.ApCliTab[pObj->ioctl_if].PmfCfg.MFPC,
+ 		pAd->ApCfg.ApCliTab[pObj->ioctl_if].PmfCfg.MFPR,
+ 		pAd->ApCfg.ApCliTab[pObj->ioctl_if].PmfCfg.PMFSHA256));
++	RTMPMakeRSNIE(pAd, pAd->ApCfg.ApCliTab[pObj->ioctl_if].wdev.AuthMode,
++			pAd->ApCfg.ApCliTab[pObj->ioctl_if].wdev.WepStatus,
++			(pObj->ioctl_if + MIN_NET_DEVICE_FOR_APCLI));
+ 
+ 	return TRUE;
+ }
+@@ -4428,6 +4457,9 @@ INT Set_ApCliPMFMFPR_Proc(
+ 		__func__, pAd->ApCfg.ApCliTab[pObj->ioctl_if].PmfCfg.MFPC,
+ 		pAd->ApCfg.ApCliTab[pObj->ioctl_if].PmfCfg.MFPR,
+ 		pAd->ApCfg.ApCliTab[pObj->ioctl_if].PmfCfg.PMFSHA256));
++	RTMPMakeRSNIE(pAd, pAd->ApCfg.ApCliTab[pObj->ioctl_if].wdev.AuthMode,
++			pAd->ApCfg.ApCliTab[pObj->ioctl_if].wdev.WepStatus,
++			(pObj->ioctl_if + MIN_NET_DEVICE_FOR_APCLI));
+ 
+ 	return TRUE;
+ }
+@@ -4451,6 +4483,23 @@ INT Set_ApCliPMFSHA256_Proc(
+ 	DBGPRINT(RT_DEBUG_ERROR, ("[PMF]%s:: Desired PMFSHA256=%d\n",
+ 			__func__, pAd->ApCfg.ApCliTab[pObj->ioctl_if].PmfCfg.Desired_PMFSHA256));
+ 
++	if (pAd->ApCfg.ApCliTab[pObj->ioctl_if].PmfCfg.Desired_MFPC &&
++	    ((pAd->ApCfg.ApCliTab[pObj->ioctl_if].wdev.AuthMode == Ndis802_11AuthModeWPA2) ||
++	     (pAd->ApCfg.ApCliTab[pObj->ioctl_if].wdev.AuthMode == Ndis802_11AuthModeWPA2PSK)) &&
++	    (pAd->ApCfg.ApCliTab[pObj->ioctl_if].wdev.WepStatus == Ndis802_11AESEnable))
++	{
++		pAd->ApCfg.ApCliTab[pObj->ioctl_if].PmfCfg.MFPC = TRUE;
++		pAd->ApCfg.ApCliTab[pObj->ioctl_if].PmfCfg.MFPR =
++			pAd->ApCfg.ApCliTab[pObj->ioctl_if].PmfCfg.Desired_MFPR;
++		pAd->ApCfg.ApCliTab[pObj->ioctl_if].PmfCfg.PMFSHA256 =
++			pAd->ApCfg.ApCliTab[pObj->ioctl_if].PmfCfg.Desired_PMFSHA256;
++		if (pAd->ApCfg.ApCliTab[pObj->ioctl_if].PmfCfg.MFPR)
++			pAd->ApCfg.ApCliTab[pObj->ioctl_if].PmfCfg.PMFSHA256 = TRUE;
++		RTMPMakeRSNIE(pAd, pAd->ApCfg.ApCliTab[pObj->ioctl_if].wdev.AuthMode,
++				pAd->ApCfg.ApCliTab[pObj->ioctl_if].wdev.WepStatus,
++				(pObj->ioctl_if + MIN_NET_DEVICE_FOR_APCLI));
++	}
++
+ 	return TRUE;
+ }
+ #endif /* DOT11W_PMF_SUPPORT */
+diff --git a/ap/ap_cfg.c b/ap/ap_cfg.c
+index 4849927..282a978 100644
+--- a/ap/ap_cfg.c
++++ b/ap/ap_cfg.c
+@@ -369,6 +369,7 @@ INT Set_ApCli_UniCode_Ssid_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+ INT Set_ApCli_Bssid_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+ INT Set_ApCli_DefaultKeyID_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+ INT Set_ApCli_WPAPSK_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT Set_ApCli_PMK_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+ INT Set_ApCli_Key1_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+ INT Set_ApCli_Key2_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+ INT Set_ApCli_Key3_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+@@ -946,6 +947,7 @@ static struct {
+ 	{"ApCliEncrypType",				Set_ApCli_EncrypType_Proc},
+ 	{"ApCliDefaultKeyID",			Set_ApCli_DefaultKeyID_Proc},
+ 	{"ApCliWPAPSK",				Set_ApCli_WPAPSK_Proc},
++	{"ApCliPMK",					Set_ApCli_PMK_Proc},
+ 	{"ApCliKey1",					Set_ApCli_Key1_Proc},
+ 	{"ApCliKey2",					Set_ApCli_Key2_Proc},
+ 	{"ApCliKey3",					Set_ApCli_Key3_Proc},
+@@ -11387,6 +11389,9 @@ INT	Set_ApCli_AuthMode_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
+ 		return FALSE;
+ 
+ 	ifIndex = pObj->ioctl_if;
++	if (ifIndex >= MAX_APCLI_NUM)
++		return FALSE;
++	pAd->ApCfg.ApCliTab[ifIndex].PmkReady = FALSE;
+ 	wdev = &pAd->ApCfg.ApCliTab[ifIndex].wdev;
+ 
+ 	if (rtstrcasecmp(arg, "WEPAUTO") == TRUE)
+@@ -11397,6 +11402,10 @@ INT	Set_ApCli_AuthMode_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
+ 		wdev->AuthMode = Ndis802_11AuthModeWPAPSK;
+ 	else if ((rtstrcasecmp(arg, "WPA2PSK") == TRUE) || (rtstrcasecmp(arg, "WPAPSKWPA2PSK") == TRUE))
+ 		wdev->AuthMode = Ndis802_11AuthModeWPA2PSK;
++	else if ((rtstrcasecmp(arg, "WPA2") == TRUE) || (rtstrcasecmp(arg, "WPA2EAP") == TRUE) || (rtstrcasecmp(arg, "WPA2-ENT") == TRUE))
++		wdev->AuthMode = Ndis802_11AuthModeWPA2;
++	else if ((rtstrcasecmp(arg, "WPA") == TRUE) || (rtstrcasecmp(arg, "WPAEAP") == TRUE))
++		wdev->AuthMode = Ndis802_11AuthModeWPA;
+ #ifdef APCLI_SAE_SUPPORT
+ 	else if ((strcmp(arg, "WPA3PSK") == 0) || (strcmp(arg, "wpa3psk") == 0))
+ 		wdev->AuthMode = Ndis802_11AuthModeWPA3PSK;
+@@ -11589,6 +11598,81 @@ INT	Set_ApCli_WPAPSK_Proc(
+ }
+ 
+ 
++/*
++    ==========================================================================
++    Description:
++        Inject the 32-byte 802.1X/EAP-TTLS derived PMK as 64 hex characters
++        (iwpriv apclii0 set ApCliPMK=<64 hex>). No /dev/kmem needed.
++    ==========================================================================
++*/
++static INT apcli_hex_nibble(char c)
++{
++	if ((c >= '0') && (c <= '9'))
++		return c - '0';
++	if ((c >= 'a') && (c <= 'f'))
++		return c - 'a' + 10;
++	if ((c >= 'A') && (c <= 'F'))
++		return c - 'A' + 10;
++	return -1;
++}
++
++INT	Set_ApCli_PMK_Proc(
++	IN	PRTMP_ADAPTER	pAd,
++	IN	RTMP_STRING *arg)
++{
++	POS_COOKIE pObj;
++	UCHAR ifIndex;
++	PAPCLI_STRUCT pApCliEntry = NULL;
++	UCHAR pmk[LEN_PMK];
++	INT i, hi, lo;
++
++	pObj = (POS_COOKIE) pAd->OS_Cookie;
++	if (pObj->ioctl_if_type != INT_APCLI)
++		return FALSE;
++
++	ifIndex = pObj->ioctl_if;
++	if (ifIndex >= MAX_APCLI_NUM)
++		return FALSE;
++	pApCliEntry = &pAd->ApCfg.ApCliTab[ifIndex];
++
++	if ((arg == NULL) || (strlen(arg) != (LEN_PMK * 2)))
++		return FALSE;
++
++	for (i = 0; i < LEN_PMK; i++)
++	{
++		hi = apcli_hex_nibble(arg[i * 2]);
++		lo = apcli_hex_nibble(arg[i * 2 + 1]);
++		if ((hi < 0) || (lo < 0))
++			return FALSE;
++		pmk[i] = (UCHAR)((hi << 4) | lo);
++	}
++
++	NdisMoveMemory(pApCliEntry->PMK, pmk, LEN_PMK);
++
++	if ((pApCliEntry->MacTabWCID > 0) &&
++	    (pApCliEntry->MacTabWCID < MAX_LEN_OF_MAC_TABLE))
++	{
++		MAC_TABLE_ENTRY *pEntry = &pAd->MacTab.Content[pApCliEntry->MacTabWCID];
++		if (IS_ENTRY_APCLI(pEntry))
++		{
++			NdisMoveMemory(pEntry->PMK, pmk, LEN_PMK);
++			if (pEntry->WpaState != AS_PTKINITDONE)
++			{
++				pEntry->WpaState = AS_PTKSTART;
++				NdisZeroMemory(pEntry->R_Counter, sizeof(pEntry->R_Counter));
++				pEntry->ReTryCounter = PEER_MSG1_RETRY_TIMER_CTR;
++				pEntry->PrivacyFilter = Ndis802_11PrivFilter8021xWEP;
++			}
++		}
++	}
++
++	pApCliEntry->PmkReady = TRUE;
++	DBGPRINT(RT_DEBUG_TRACE, ("IF(apcli%d) Set_ApCli_PMK_Proc: PMK injected (ready=%d)\n",
++				ifIndex, pApCliEntry->PmkReady));
++	return TRUE;
++}
++
++
+ /*
+     ==========================================================================
+     Description:
+diff --git a/ap/apcli_assoc.c b/ap/apcli_assoc.c
+index a97dfad..aa07a71 100644
+--- a/ap/apcli_assoc.c
++++ b/ap/apcli_assoc.c
+@@ -516,9 +516,11 @@ static VOID ApCliMlmeAssocReqAction(
+ 			FrameLen += tmp;
+ 		}
+ 
+-		/* Append RSN_IE when WPAPSK OR WPA2PSK, */
++		/* Append RSN_IE when WPAPSK/WPA2PSK or WPA/WPA2-Enterprise, */
+ 		if (((wdev->AuthMode == Ndis802_11AuthModeWPAPSK) || 
+ 			(wdev->AuthMode == Ndis802_11AuthModeWPA2PSK)
++			|| (wdev->AuthMode == Ndis802_11AuthModeWPA2)
++			|| (wdev->AuthMode == Ndis802_11AuthModeWPA)
+ #ifdef APCLI_SAE_SUPPORT
+ 			|| (pentry->AuthMode == Ndis802_11AuthModeWPA3PSK)
+ 			|| (pentry->AuthMode == Ndis802_11AuthModeWPA2PSK)
+@@ -537,6 +539,7 @@ static VOID ApCliMlmeAssocReqAction(
+ 			RSNIe = IE_WPA;
+ 			
+ 			if ((wdev->AuthMode == Ndis802_11AuthModeWPA2PSK)
++				|| (wdev->AuthMode == Ndis802_11AuthModeWPA2)
+ #ifdef APCLI_SAE_SUPPORT
+ 				|| (pentry->AuthMode == Ndis802_11AuthModeWPA3PSK)
+ 				|| (pentry->AuthMode == Ndis802_11AuthModeWPA2PSK)
+diff --git a/common/cmm_wpa.c b/common/cmm_wpa.c
+index 6faf88c..b7d316d 100644
+--- a/common/cmm_wpa.c
++++ b/common/cmm_wpa.c
+@@ -1276,6 +1276,24 @@ VOID PeerPairMsg1Action(
+ 	if ((!pEntry) || (!IS_ENTRY_CLIENT(pEntry) && !IS_ENTRY_APCLI(pEntry)))
+ 		return;
+ 
++#ifdef APCLI_SUPPORT
++	/* For WPA2/WPA-Enterprise APCLI, do not answer Msg1 before the
++	 * userspace eap_ttls daemon has injected the derived PMK.  Drop it
++	 * without touching replay/state so the AP retransmits Msg1 later.
++	 */
++	if (IS_ENTRY_APCLI(pEntry) &&
++		((pEntry->AuthMode == Ndis802_11AuthModeWPA2) ||
++		 (pEntry->AuthMode == Ndis802_11AuthModeWPA)))
++	{
++		if ((pEntry->func_tb_idx < MAX_APCLI_NUM) &&
++		    (!pAd->ApCfg.ApCliTab[pEntry->func_tb_idx].PmkReady))
++		{
++			DBGPRINT(RT_DEBUG_TRACE, ("%s: ApCli PMK not injected yet; ignore Msg1\n", __func__));
++			return;
++		}
++	}
++#endif /* APCLI_SUPPORT */
++
+ #ifdef A4_CONN
+ 	pHeader = (PHEADER_802_11)Elem->Msg;
+ 	if (pHeader->FC.FrDs == 1 && pHeader->FC.ToDs == 1)
+@@ -4082,14 +4100,32 @@ static VOID RTMPMakeRsnIeAKM(
+ #ifdef CONFIG_AP_SUPPORT
+                 IF_DEV_CONFIG_OPMODE_ON_AP(pAd)
+                 {
+-                        if (pAd->ApCfg.MBSSID[apidx].PmfCfg.MFPR) {
+-                                NdisMoveMemory(pRsnie_auth->auth[0].oui, OUI_WPA2_1X_SHA256, 4);
+-                                DBGPRINT(RT_DEBUG_WARN, ("[PMF]%s: Insert 1X-SHA256 to AKM of RSNIE\n", __FUNCTION__));
+-                        } else if ((pAd->ApCfg.MBSSID[apidx].PmfCfg.MFPC) && (pAd->ApCfg.MBSSID[apidx].PmfCfg.PMFSHA256)) {
+-                                NdisMoveMemory(pRsnie_auth->auth[0].oui + (4*AkmCnt), OUI_WPA2_1X_SHA256, 4);
+-                                AkmCnt++;
+-                                DBGPRINT(RT_DEBUG_WARN, ("[PMF]%s: Insert 1X-SHA256 to AKM of RSNIE\n", __FUNCTION__));
+-                        }
++#ifdef APCLI_DOT11W_PMF_SUPPORT
++#ifdef APCLI_SUPPORT
++			if (apidx >= MIN_NET_DEVICE_FOR_APCLI) {
++				PAPCLI_STRUCT pApCliEntry = &pAd->ApCfg.ApCliTab[apidx - MIN_NET_DEVICE_FOR_APCLI];
++
++				if (pApCliEntry->PmfCfg.MFPR) {
++					NdisMoveMemory(pRsnie_auth->auth[0].oui, OUI_WPA2_1X_SHA256, 4);
++					DBGPRINT(RT_DEBUG_WARN, ("[PMF]%s: Insert 1X-SHA256 to AKM of RSNIE\n", __FUNCTION__));
++				} else if ((pApCliEntry->PmfCfg.MFPC) && (pApCliEntry->PmfCfg.PMFSHA256)) {
++					NdisMoveMemory(pRsnie_auth->auth[0].oui + (4*AkmCnt), OUI_WPA2_1X_SHA256, 4);
++					AkmCnt++;
++					DBGPRINT(RT_DEBUG_WARN, ("[PMF]%s: Insert 1X-SHA256 to AKM of RSNIE\n", __FUNCTION__));
++				}
++			} else
++#endif /* APCLI_SUPPORT */
++#endif /* APCLI_DOT11W_PMF_SUPPORT */
++			if (apidx < pAd->ApCfg.BssidNum) {
++				if (pAd->ApCfg.MBSSID[apidx].PmfCfg.MFPR) {
++					NdisMoveMemory(pRsnie_auth->auth[0].oui, OUI_WPA2_1X_SHA256, 4);
++					DBGPRINT(RT_DEBUG_WARN, ("[PMF]%s: Insert 1X-SHA256 to AKM of RSNIE\n", __FUNCTION__));
++				} else if ((pAd->ApCfg.MBSSID[apidx].PmfCfg.MFPC) && (pAd->ApCfg.MBSSID[apidx].PmfCfg.PMFSHA256)) {
++					NdisMoveMemory(pRsnie_auth->auth[0].oui + (4*AkmCnt), OUI_WPA2_1X_SHA256, 4);
++					AkmCnt++;
++					DBGPRINT(RT_DEBUG_WARN, ("[PMF]%s: Insert 1X-SHA256 to AKM of RSNIE\n", __FUNCTION__));
++				}
++			}
+                 }
+ #endif /* CONFIG_AP_SUPPORT */
+ #endif /* DOT11W_PMF_SUPPORT */
+@@ -4485,10 +4521,12 @@ VOID RTMPMakeRSNIE(RTMP_ADAPTER *pAd, UINT AuthMode, UINT WepStatus, UCHAR apidx
+ 		{
+ 			UINT apcliIfidx = 0;
+ 
+-			/* Only support WPAPSK or WPA2PSK for AP-Client mode */
++			/* Support WPAPSK/WPA2PSK and WPA/WPA2-Enterprise for AP-Client */
+ 			{
+ 				if ((AuthMode != Ndis802_11AuthModeWPAPSK) &&
+-					(AuthMode != Ndis802_11AuthModeWPA2PSK))
++					(AuthMode != Ndis802_11AuthModeWPA2PSK) &&
++					(AuthMode != Ndis802_11AuthModeWPA2) &&
++					(AuthMode != Ndis802_11AuthModeWPA))
+ 				return;
+ 			}
+ 
+@@ -4712,10 +4750,12 @@ VOID WPAMakeEntryRSNIE(
+ 			if (apidx >= MIN_NET_DEVICE_FOR_APCLI) {
+ 				UINT apcliIfidx = 0;
+ 
+-				/* Only support WPAPSK or WPA2PSK for AP-Client mode */
++				/* Support WPAPSK/WPA2PSK and WPA/WPA2-Enterprise for AP-Client */
+ 				{
+ 					if ((AuthMode != Ndis802_11AuthModeWPAPSK) &&
+ 						(AuthMode != Ndis802_11AuthModeWPA2PSK)
++						&& (AuthMode != Ndis802_11AuthModeWPA2)
++						&& (AuthMode != Ndis802_11AuthModeWPA)
+ #ifdef APCLI_SAE_SUPPORT
+ 						&& (AuthMode != Ndis802_11AuthModeWPA3PSK)
+ #endif
+diff --git a/common/mlme.c b/common/mlme.c
+index da2e463..373acfb 100644
+--- a/common/mlme.c
++++ b/common/mlme.c
+@@ -4327,6 +4327,7 @@ VOID BssCipherParse(BSS_ENTRY *pBss)
+ 								pBss->AuthModeAux = Ndis802_11AuthModeWPANone;
+ 							break;                                                        
+ 						case 1:
++						case 5: /* 802.1X-SHA256 (WPA2-Enterprise, PMF/SHA256) */
+ #ifdef DOT11R_FT_SUPPORT
+ 						case 3:
+ #endif /* DOT11R_FT_SUPPORT */
+@@ -4335,6 +4336,10 @@ VOID BssCipherParse(BSS_ENTRY *pBss)
+ 								pBss->AuthMode = Ndis802_11AuthModeWPA2;
+ 							else
+ 								pBss->AuthModeAux = Ndis802_11AuthModeWPA2;
++#ifdef DOT11W_PMF_SUPPORT
++							if (pAKM->Type == 5)
++								pBss->IsSupportSHA256KeyDerivation = TRUE;
++#endif /* DOT11W_PMF_SUPPORT */
+ 							break;
+ 						case 2:
+ #ifdef DOT11R_FT_SUPPORT
+diff --git b/dump.mk b/dump.mk
+new file mode 100644
+index 0000000..d4d19a1
+--- /dev/null
++++ b/dump.mk
+@@ -0,0 +1,28 @@
++RT28xx_DIR := .
++MODULE := mt7603e
++CHIPSET := mt7603e
++RT28xx_MODE := AP
++TARGET := LINUX
++PLATFORM := PC
++OSABL := NO
++PREALLOC := NO
++
++include $(RT28xx_DIR)/os/linux/config.mk
++
++WFLAGS_SAVED := $(WFLAGS)
++
++include $(RT28xx_DIR)/os/linux/Makefile.6
++
++.PHONY: dump
++dump:
++	@echo "==WFLAGS=="
++	@echo "$(WFLAGS)"
++	@echo "==OBJS=="
++	@echo "$(obj_ap) $(obj_vht) $(obj_cmm) $(obj_wsc) $(obj_phy) $(obj_mac) $(obj_misc)"
++	@echo "==OBJMOD=="
++	@echo "$(obj-m)"
++	@echo "==MODNAME=="
++	@echo "$(MOD_NAME)"
++	@echo "==TOPMODS=="
++	@echo "$(mt7603e_ap-objs)"
++	@echo "==END=="
+diff --git a/include/eeprom.h b/include/eeprom.h
+index a258db6..61ce857 100644
+--- a/include/eeprom.h
++++ b/include/eeprom.h
+@@ -52,10 +52,10 @@
+ 
+ #define EEPROM_DEFULT_BIN_FILE	"RT30xxEEPROM.bin"
+ #ifdef BB_SOC
+-#define BIN_FILE_PATH				"/etc/RT30xxEEPROM.bin"
++#define BIN_FILE_PATH				"/wlan/caldata"
+ #else
+ //#define BIN_FILE_PATH				"/tmp/RT30xxEEPROM.bin"
+-#define BIN_FILE_PATH				"/etc/RT30xxEEPROM.bin"
++#define BIN_FILE_PATH				"/wlan/caldata"
+ #endif /* BB_SOC */
+ 
+ #define EEPROM_1ST_FILE_DIR		"/etc_ro/Wireless/iNIC/"
+diff --git a/include/os/rt_linux.h b/include/os/rt_linux.h
+index 2355061..b4967c9 100644
+--- a/include/os/rt_linux.h
++++ b/include/os/rt_linux.h
+@@ -155,10 +155,10 @@ typedef struct usb_ctrlrequest devctrlrequest;
+ 
+ #if defined(CONFIG_FIRST_IF_MT7603E) || defined(CONFIG_SECOND_IF_MT7603E)
+ //for SDK's PATH
+-#define AP_PROFILE_PATH			"/etc/Wireless/RT2860/RT2860.dat"
++#define AP_PROFILE_PATH			"/var/tmp/mt7603e.dat"
+ #else /* CONFIG_FIRST_IF_MT7603E */
+ //for PC's PATH
+-#define AP_PROFILE_PATH			"/etc/Wireless/RT2860AP/RT2860AP.dat"
++#define AP_PROFILE_PATH			"/var/tmp/mt7603e.dat"
+ #endif /* !CONFIG_FIRST_IF_MT7603E */
+ #define AP_RTMP_FIRMWARE_FILE_NAME "/etc/Wireless/RT2860AP/RT2860AP.bin"
+ 
+@@ -1005,11 +1005,13 @@ do{                    \
+ 	writew(SWAP16((_V)), (PUSHORT)((_A)->CSRBaseAddress + (_R)));	\
+ }
+ #else
++extern unsigned int fixed_pci_read_u32(int bus, const volatile void __iomem *addr);
++
+ #define RTMP_IO_READ32(_A, _R, _pV)								\
+ do{																\
+     if ((_A)->bPCIclkOff == FALSE)                                  \
+     {                                                               \
+-		(*(_pV) = readl((void *)((_A)->CSRBaseAddress + (_R))));			\
++		(*(_pV) = fixed_pci_read_u32(0, (const volatile void __iomem *)((_A)->CSRBaseAddress + (_R))));			\
+     }                                                               \
+     else															\
+ 		*(_pV) = 0;													\
+@@ -1017,7 +1019,7 @@ do{																\
+ 
+ #define RTMP_IO_FORCE_READ32(_A, _R, _pV)							\
+ {																	\
+-	(*(_pV) = readl((void *)((_A)->CSRBaseAddress + (_R))));			\
++	(*(_pV) = fixed_pci_read_u32(0, (const volatile void __iomem *)((_A)->CSRBaseAddress + (_R))));			\
+ }
+ 
+ #if defined(BRCM_6358) || defined(RALINK_2880) || defined(RALINK_3052) || defined(RALINK_2883) || defined(RTMP_RBUS_SUPPORT) || defined(BB_SOC)
+diff --git a/include/os/rt_linux_cmm.h b/include/os/rt_linux_cmm.h
+index d31075e..2939373 100644
+--- a/include/os/rt_linux_cmm.h
++++ b/include/os/rt_linux_cmm.h
+@@ -84,6 +84,11 @@ RTMP_DECLARE_DRV_OPS_FUNCTION(pci);
+ 
+ #endif /* OS_ABL_FUNC_SUPPORT */
+ 
++#ifdef RTMP_DRV_NAME_OVERRIDE
++#undef RTMP_DRV_NAME
++#define RTMP_DRV_NAME RTMP_DRV_NAME_OVERRIDE
++#endif
++
+ 
+ /*****************************************************************************
+  *	OS task related data structure and definitions
+diff --git a/include/rtmp.h b/include/rtmp.h
+index d70d19b..2e6b8bc 100644
+--- a/include/rtmp.h
++++ b/include/rtmp.h
+@@ -2957,8 +2957,8 @@ typedef struct _MAC_TABLE_ENTRY {
+ 	UCHAR SNonce[LEN_KEY_DESC_NONCE];
+ 	UCHAR R_Counter[LEN_KEY_DESC_REPLAY];
+ 	UCHAR PTK[64];
+-#if defined(DOT11_SAE_SUPPORT) || defined(CONFIG_OWE_SUPPORT)
+ 	UCHAR PMK[LEN_PMK];
++#if defined(DOT11_SAE_SUPPORT) || defined(CONFIG_OWE_SUPPORT)
+ 	UINT8 key_deri_alg;
+ #endif
+ #ifdef CONFIG_OWE_SUPPORT
+@@ -3681,8 +3681,9 @@ typedef struct _APCLI_STRUCT {
+ 
+ 	UCHAR PSK[100];		/* reserve PSK key material */
+ 	UCHAR PSKLen;
+-	UCHAR PMK[32];		/* WPA PSK mode PMK */
++	UCHAR PMK[32];		/* WPA PSK / 802.1X derived PMK */
+ 	UCHAR GTK[32];		/* GTK from authenticator */
++	BOOLEAN PmkReady;	/* TRUE after userspace injected 802.1X PMK */
+ 
+ 	/*CIPHER_KEY            PairwiseKey; */
+ 	CIPHER_KEY SharedKey[SHARE_KEY_NUM];
+@@ -5483,7 +5484,6 @@ MONITOR_STRUCT monitor_ctrl;
+ 	ULONG PSETriggerType2Count;
+ 	ULONG PSEResetFailCount;
+ 	BOOLEAN pse_reset_exclude_flag;	
+-#ifdef DMA_RESET_SUPPORT
+ 	UINT32 bcn_didx_val;
+ 	UCHAR bcn_not_idle_tx_dma_busy;
+ 	ULONG dma_force_reset_count;
+@@ -5500,7 +5500,6 @@ MONITOR_STRUCT monitor_ctrl;
+ 	ULONG AC3HitCount;
+ 	ULONG MgtHitCount;
+ 
+-#endif /* DMA_RESET_SUPPORT */
+ 
+ 	ULONG SkipTxRCount;
+ 	UINT shortretry;
+@@ -6809,7 +6808,9 @@ INT wdev_init(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, UINT wdev_type);
+ INT wdev_tx_pkts(NDIS_HANDLE dev_hnd, PPNDIS_PACKET pkt_list, UINT pkt_cnt, struct wifi_dev *wdev);
+ struct wifi_dev *WdevSearchByAddress(RTMP_ADAPTER *pAd, UCHAR *Address);
+ struct wifi_dev *wdev_search_by_address(RTMP_ADAPTER *pAd, UCHAR *Address);
++#ifdef MAC_REPEATER_SUPPORT
+ REPEATER_CLIENT_ENTRY *lookup_rept_entry(RTMP_ADAPTER *pAd, PUCHAR address);
++#endif
+ 
+ 
+ VOID rtmp_ps_init(RTMP_ADAPTER *pAd);
+diff --git a/include/rtmp_def.h b/include/rtmp_def.h
+index 5c82bf0..5c8cba6 100644
+--- a/include/rtmp_def.h
++++ b/include/rtmp_def.h
+@@ -2076,8 +2076,8 @@ typedef struct _WIFI_NODE_TYPE {
+ #define INF_MAIN_DEV_NAME		"rai"
+ #define INF_MBSSID_DEV_NAME		"rai"
+ #else
+-#define INF_MAIN_DEV_NAME		"ra"
+-#define INF_MBSSID_DEV_NAME		"ra"
++#define INF_MAIN_DEV_NAME		"wlan"
++#define INF_MBSSID_DEV_NAME		"wlan"
+ #endif
+ #endif /* ANDROID_SUPPORT */
+ 
+@@ -2090,7 +2090,7 @@ typedef struct _WIFI_NODE_TYPE {
+ #define INF_MONITOR_DEV_NAME	"moni"
+ #else
+ #define INF_WDS_DEV_NAME		"wds"
+-#define INF_APCLI_DEV_NAME		"apcli"
++#define INF_APCLI_DEV_NAME		"apclii"
+ #define INF_MESH_DEV_NAME		"mesh"
+ #define INF_P2P_DEV_NAME		"p2p"
+ #define INF_MONITOR_DEV_NAME	"mon"
+diff --git a/include/rtmp_type.h b/include/rtmp_type.h
+index 348d478..deb51b0 100644
+--- a/include/rtmp_type.h
++++ b/include/rtmp_type.h
+@@ -40,9 +40,7 @@
+ #ifdef LINUX
+ /* Put platform dependent declaration here */
+ /* For example, linux type definition */
+-#if defined(DOT11_SAE_SUPPORT) || defined(CONFIG_OWE_SUPPORT)
+ typedef char INT8;
+-#endif
+ typedef unsigned char UINT8;
+ typedef unsigned short UINT16;
+ typedef unsigned int UINT32;
+diff --git a/os/linux/config.mk b/os/linux/config.mk
+index 1851b3f..bcedc3d 100644
+--- a/os/linux/config.mk
++++ b/os/linux/config.mk
+@@ -35,7 +35,7 @@ HAS_LLTD=y
+ HAS_WDS=n
+ 
+ # Support AP-Client function
+-HAS_APCLI=n
++HAS_APCLI=y
+ 
+ # Support MULTI AP-Client function
+ HAS_MULTI_APCLI=n
+@@ -159,7 +159,7 @@ HAS_IFUP_IN_PROBE_SUPPORT=n
+ 
+ 
+ #Support for dot11w Protected Management Frame
+-HAS_DOT11W_PMF_SUPPORT=n
++HAS_DOT11W_PMF_SUPPORT=y
+ 
+ 
+ #Support TXRX SW Antenna Diversity
+@@ -747,6 +747,9 @@ endif
+ 
+ ifeq ($(HAS_DOT11W_PMF_SUPPORT),y)
+ WFLAGS += -DDOT11W_PMF_SUPPORT -DSOFT_ENCRYPT
++ifeq ($(HAS_APCLI),y)
++WFLAGS += -DAPCLI_DOT11W_PMF_SUPPORT
++endif
+ endif
+ 
+ ifeq ($(HAS_LED_CONTROL_SUPPORT),y)
+diff --git a/os/linux/pci_main_dev.c b/os/linux/pci_main_dev.c
+index 22bf0c0..41cc8c0 100644
+--- a/os/linux/pci_main_dev.c
++++ b/os/linux/pci_main_dev.c
+@@ -32,6 +32,7 @@
+ #include "rt_os_util.h"
+ #include "rt_os_net.h"
+ #include <linux/pci.h>
++#include <linux/dma-mapping.h>
+ #ifdef WIFI_DIAG
+ #include "diag.h"
+ #endif
+@@ -62,6 +63,10 @@ static struct pci_device_id rt_pci_tbl[] DEVINITDATA =
+ 	{} /* terminate list */
+ };
+ 
++static int workmode = 0;
++module_param(workmode, int, 0);
++MODULE_PARM_DESC(workmode, "rt_wifi: wireless work mode");
++
+ MODULE_DEVICE_TABLE(pci, rt_pci_tbl);
+ 
+ 
+@@ -259,6 +264,9 @@ static int DEVINIT rt_pci_probe(struct pci_dev *pdev, const struct pci_device_id
+ 		return rv;
+ 	}
+ 
++	/* ZTE F680 (ZX279128): configure coherent DMA ops on PCIe device (matches stock). */
++	arch_setup_dma_ops(&pdev->dev, 0, 0, NULL, true);
++
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(2,5,0)
+ 	print_name = (char *)pci_name(pdev);
+ #else
+diff --git a/os/linux/rt_linux.c b/os/linux/rt_linux.c
+index e8fd15f..91bcf2f 100644
+--- a/os/linux/rt_linux.c
++++ b/os/linux/rt_linux.c
+@@ -854,19 +854,14 @@ void RtmpOSFileSeek(RTMP_OS_FD osfd, int offset)
+ 
+ int RtmpOSFileRead(RTMP_OS_FD osfd, char *pDataPtr, int readLen)
+ {
+-	/* The object must have a read method */
+-	if (osfd->f_op && osfd->f_op->read) {
+-		return osfd->f_op->read(osfd, pDataPtr, readLen, &osfd->f_pos);
+-	} else {
+-		DBGPRINT(RT_DEBUG_ERROR, ("no file read method\n"));
+-		return -1;
+-	}
++	/* Linux 4.1 tmpfs/jffs2 use read_iter with f_op->read == NULL (matches stock). */
++	return vfs_read(osfd, pDataPtr, readLen, &osfd->f_pos);
+ }
+ 
+ 
+ int RtmpOSFileWrite(RTMP_OS_FD osfd, char *pDataPtr, int writeLen)
+ {
+-	return osfd->f_op->write(osfd, pDataPtr, (size_t) writeLen, &osfd->f_pos);
++	return vfs_write(osfd, pDataPtr, (size_t) writeLen, &osfd->f_pos);
+ }
+ 
+ 
+@@ -1927,7 +1922,7 @@ VOID RtmpDrvAllMacPrint(
+ 			 ("-->2) %s: Error %ld opening %s\n", __FUNCTION__,
+ 			  -PTR_ERR(file_w), fileName));
+ 	} else {
+-		if (file_w->f_op && file_w->f_op->write) {
++		if (file_w->f_op) {
+ 			file_w->f_pos = 0;
+ 			macAddr = AddrStart;
+ 
+@@ -1937,7 +1932,7 @@ VOID RtmpDrvAllMacPrint(
+ 				sprintf(msg, "%04x = %08x\n", macAddr, macValue);
+ 
+ 				/* write data to file */
+-				file_w->f_op->write(file_w, msg, strlen(msg), &file_w->f_pos);
++				vfs_write(file_w, msg, strlen(msg), &file_w->f_pos);
+ 
+ 				printk("%s", msg);
+ 				macAddr += AddrStep;
+@@ -1978,7 +1973,7 @@ VOID RtmpDrvAllE2PPrint(
+ 			 ("-->2) %s: Error %ld opening %s\n", __FUNCTION__,
+ 			  -PTR_ERR(file_w), fileName));
+ 	} else {
+-		if (file_w->f_op && file_w->f_op->write) {
++		if (file_w->f_op) {
+ 			file_w->f_pos = 0;
+ 			eepAddr = 0x00;
+ 
+@@ -1987,7 +1982,7 @@ VOID RtmpDrvAllE2PPrint(
+ 				sprintf(msg, "%08x = %04x\n", eepAddr, eepValue);
+ 
+ 				/* write data to file */
+-				file_w->f_op->write(file_w, msg, strlen(msg), &file_w->f_pos);
++				vfs_write(file_w, msg, strlen(msg), &file_w->f_pos);
+ 
+ 				printk("%s", msg);
+ 				eepAddr += AddrStep;
+@@ -2022,10 +2017,10 @@ VOID RtmpDrvAllRFPrint(
+ 			 ("-->2) %s: Error %ld opening %s\n", __FUNCTION__,
+ 			  -PTR_ERR(file_w), fileName));
+ 	} else {
+-		if (file_w->f_op && file_w->f_op->write) {
++		if (file_w->f_op) {
+ 			file_w->f_pos = 0;
+ 			/* write data to file */
+-			file_w->f_op->write(file_w, pBuf, BufLen, &file_w->f_pos);
++			vfs_write(file_w, pBuf, BufLen, &file_w->f_pos);
+ 		}
+ 		filp_close(file_w, NULL);
+ 	}
+diff --git a/os/linux/rt_profile.c b/os/linux/rt_profile.c
+index 02439be..32be56a 100644
+--- a/os/linux/rt_profile.c
++++ b/os/linux/rt_profile.c
+@@ -24,6 +24,10 @@
+  */
+  
+ #include "rt_config.h"
++#include "eeprom.h"
++#ifndef DEFAULT_RF_OFFSET
++#define DEFAULT_RF_OFFSET 0x40000
++#endif
+ 
+ #if defined(BB_SOC) && defined(BB_RA_HWNAT_WIFI)
+ #include <linux/foe_hook.h>
+@@ -57,8 +61,8 @@
+ #define FIRST_EEPROM_FILE_PATH	"/etc/wireless/mt7603e/mt7603.eeprom.dat"
+ #define FIRST_AP_PROFILE_PATH		"/etc/wireless/mt7603e/mt7603.dat"
+ #else
+-#define FIRST_EEPROM_FILE_PATH	"/etc_ro/Wireless/RT2860/"
+-#define FIRST_AP_PROFILE_PATH		"/etc/Wireless/RT2860/RT2860.dat"
++#define FIRST_EEPROM_FILE_PATH	"/wlan/"
++#define FIRST_AP_PROFILE_PATH		"/var/tmp/mt7603e.dat"
+ #endif
+ #define FIRST_CHIP_ID	xdef_to_str(CONFIG_RT_FIRST_CARD)
+ 
+@@ -67,7 +71,7 @@
+ #define SECOND_AP_PROFILE_PATH		"/etc/wireless/mt7603e/mt7603.dat"
+ #else
+ #define SECOND_EEPROM_FILE_PATH	"/etc_ro/Wireless/iNIC/"
+-#define SECOND_AP_PROFILE_PATH	"/etc/Wireless/iNIC/iNIC_ap.dat"
++#define SECOND_AP_PROFILE_PATH	"/var/tmp/mt7603e.dat"
+ #endif
+ #define SECOND_CHIP_ID	xdef_to_str(CONFIG_RT_SECOND_CARD)
+ 
+@@ -689,7 +693,7 @@ NDIS_STATUS	RTMPReadParametersHook(RTMP_ADAPTER *pAd)
+ 		{
+ #ifndef OS_ABL_SUPPORT
+ 			// TODO: need to roll back when convert into OSABL code
+-				 fsize = (ULONG)srcf->f_dentry->d_inode->i_size;
++				 fsize = (ULONG)srcf->f_path.dentry->d_inode->i_size;
+ 				if (buf_size < (fsize + 1))
+ 					buf_size = fsize + 1;
+ #endif /* OS_ABL_SUPPORT */
+diff --git a/os/linux/rt_rbus_pci_util.c b/os/linux/rt_rbus_pci_util.c
+index dcb62b0..128ee75 100644
+--- a/os/linux/rt_rbus_pci_util.c
++++ b/os/linux/rt_rbus_pci_util.c
+@@ -32,10 +32,13 @@ void RtmpAllocDescBuf(
+ 	OUT VOID **VirtualAddress,
+ 	OUT PNDIS_PHYSICAL_ADDRESS	phy_addr)
+ {
+-	dma_addr_t DmaAddr = (dma_addr_t)(*phy_addr);
++	/* ZTE F680 (ZX279128): hardware-coherent PCIe DMA without DMA_CMA
++	 * (non-coherent atomic_pool is only 256 KiB). Match stock mt7603e_ap.ko. */
++	size_t sz = (Length > 32) ? Length : 32;
++	void *va = kmalloc(sz, GFP_ATOMIC | __GFP_ZERO);
+ 
+-	*VirtualAddress = (PVOID)pci_alloc_consistent(pPciDev,sizeof(char)*Length, &DmaAddr);
+-	*phy_addr = (NDIS_PHYSICAL_ADDRESS)DmaAddr;
++	*VirtualAddress = va;
++	*phy_addr = va ? (NDIS_PHYSICAL_ADDRESS)virt_to_phys(va) : 0;
+ }
+ 
+ 
+@@ -46,9 +49,7 @@ void RtmpFreeDescBuf(
+ 	IN VOID *VirtualAddress,
+ 	IN NDIS_PHYSICAL_ADDRESS phy_addr)
+ {
+-	dma_addr_t DmaAddr = (dma_addr_t)(phy_addr);
+-
+-	pci_free_consistent(pPciDev, Length, VirtualAddress, DmaAddr);
++	kfree(VirtualAddress);
+ }
+ 
+ 
+@@ -61,10 +62,11 @@ void RTMP_AllocateFirstTxBuffer(
+ 	OUT	PVOID					*VirtualAddress,
+ 	OUT	PNDIS_PHYSICAL_ADDRESS	phy_addr)
+ {
+-	dma_addr_t DmaAddr = (dma_addr_t)(*phy_addr);
++	size_t sz = (Length > 32) ? Length : 32;
++	void *va = kmalloc(sz, GFP_ATOMIC | __GFP_ZERO);
+ 
+-	*VirtualAddress = (PVOID)pci_alloc_consistent(pPciDev,sizeof(char)*Length, &DmaAddr);
+-	*phy_addr = (NDIS_PHYSICAL_ADDRESS)DmaAddr;
++	*VirtualAddress = va;
++	*phy_addr = va ? (NDIS_PHYSICAL_ADDRESS)virt_to_phys(va) : 0;
+ }
+ 
+ 
+@@ -75,8 +77,7 @@ void RTMP_FreeFirstTxBuffer(
+ 	IN VOID *VirtualAddress,
+ 	IN NDIS_PHYSICAL_ADDRESS phy_addr)
+ {
+-	dma_addr_t DmaAddr = (dma_addr_t)(phy_addr);
+-	pci_free_consistent(pPciDev, Length, VirtualAddress, DmaAddr);
++	kfree(VirtualAddress);
+ }
+ 
+ 
+@@ -138,51 +139,13 @@ PNDIS_PACKET RTMP_AllocateRxPacketBuffer(
+  */
+ ra_dma_addr_t linux_pci_map_single(void *pPciDev, void *ptr, size_t size, int sd_idx, int direction)
+ {
+-	if (direction == RTMP_PCI_DMA_TODEVICE)
+-		direction = PCI_DMA_TODEVICE;
+-
+-	if (direction == RTMP_PCI_DMA_FROMDEVICE)
+-		direction = PCI_DMA_FROMDEVICE;
+-
+-	/* 
+-		------ Porting Information ------
+-		> For Tx Alloc:
+-			mgmt packets => sd_idx = 0
+-			SwIdx: pAd->MgmtRing.TxCpuIdx
+-			pTxD : pAd->MgmtRing.Cell[SwIdx].AllocVa;
+-	 
+-			data packets => sd_idx = 1
+-	 		TxIdx : pAd->TxRing[pTxBlk->QueIdx].TxCpuIdx 
+-	 		QueIdx: pTxBlk->QueIdx 
+-	 		pTxD  : pAd->TxRing[pTxBlk->QueIdx].Cell[TxIdx].AllocVa;
+-
+-	 	> For Rx Alloc:
+-	 		sd_idx = -1
+-	*/
+-
+-/*	pAd = (PRTMP_ADAPTER)handle; */
+-/*	pObj = (POS_COOKIE)pAd->OS_Cookie; */
+-	
+-	{
+-		return (ra_dma_addr_t)pci_map_single(pPciDev, ptr, size, direction);
+-	}
+-
++	/* ZTE F680 (ZX279128): hardware-coherent PCIe DMA (matches stock mt7603e_ap.ko). */
++	return (ra_dma_addr_t)virt_to_phys(ptr);
+ }
+ 
+ void linux_pci_unmap_single(void *pPciDev, ra_dma_addr_t radma_addr, size_t size, int direction)
+ {
+-	dma_addr_t DmaAddr = (dma_addr_t)radma_addr;
+-
+-
+-	if (direction == RTMP_PCI_DMA_TODEVICE)
+-		direction = PCI_DMA_TODEVICE;
+-
+-	if (direction == RTMP_PCI_DMA_FROMDEVICE)
+-		direction = PCI_DMA_FROMDEVICE;
+-	
+-	if (size > 0)
+-		pci_unmap_single(pPciDev, DmaAddr, size, direction);
+-	
++	/* Hardware-coherent PCIe DMA: no cache invalidation needed (matches stock). */
+ }
+ 
+ 
+diff --git b/os/linux/zte_compat.c b/os/linux/zte_compat.c
+new file mode 100644
+index 0000000..091923b
+--- /dev/null
++++ b/os/linux/zte_compat.c
+@@ -0,0 +1,51 @@
++/*
++ * zte_compat.c - ZTE F680 (ZXHN V6.0) compatibility exports required by
++ * the stock mt7615_ap.ko (5 GHz) module when mt7603e_ap.ko is replaced by
++ * this rebuilt driver.
++ *
++ * These 9 symbols are the exact intersection of stock mt7615_ap.ko's
++ * undefined symbols with stock mt7603e_ap.ko's __ksymtab exports.
++ * Compiled only when -DF680_COMPAT_EXPORTS is set (replacement build);
++ * side-by-side test builds leave it empty so they can load alongside the
++ * stock mt7603e_ap.ko without duplicate exports.
++ */
++
++#ifdef F680_COMPAT_EXPORTS
++
++#include <linux/module.h>
++#include <linux/types.h>
++
++/* 7 zero-initialized 4-byte hook/xmit pointer slots. */
++void *ZTE_wifi1_mcast_xmit;
++EXPORT_SYMBOL(ZTE_wifi1_mcast_xmit);
++
++void *ZTE_wifi1_bcast_xmit;
++EXPORT_SYMBOL(ZTE_wifi1_bcast_xmit);
++
++void *apcli_bcast_xmit;
++EXPORT_SYMBOL(apcli_bcast_xmit);
++
++void *apcli_unicast_xmit;
++EXPORT_SYMBOL(apcli_unicast_xmit);
++
++void *ZTE_wifi1_unicast_xmit;
++EXPORT_SYMBOL(ZTE_wifi1_unicast_xmit);
++
++void *ZTE_wifi1_lookup_unicast_xmit;
++EXPORT_SYMBOL(ZTE_wifi1_lookup_unicast_xmit);
++
++void *ZTE_wifi1_pkt_count_hook;
++EXPORT_SYMBOL(ZTE_wifi1_pkt_count_hook);
++
++/* 72-byte dual-band WSC selection state shared with mt7615_ap.ko. */
++unsigned char WscDualbandSelect[72];
++EXPORT_SYMBOL(WscDualbandSelect);
++
++/* Stock semantics: *(u32 *)(WscDualbandSelect + 4) |= val; */
++void WscGlobalSelectSet(unsigned int val)
++{
++	*(unsigned int *)(WscDualbandSelect + 4) |= val;
++}
++EXPORT_SYMBOL(WscGlobalSelectSet);
++
++#endif /* F680_COMPAT_EXPORTS */
+diff --git a/tx_rx/wdev_rx.c b/tx_rx/wdev_rx.c
+index 6fa5399..52d7cc2 100644
+--- a/tx_rx/wdev_rx.c
++++ b/tx_rx/wdev_rx.c
+@@ -953,6 +953,21 @@ VOID rx_eapol_frm_handle(
+ 		}
+ 	}
+ 
++#ifdef APCLI_SUPPORT
++	/* WPA2/WPA-Enterprise APCLI: deliver EAP-Packet (EAPOL type 0) to
++	 * userspace (apclii0) so eap_ttls can run EAP-TTLS; keep EAPOL-Key
++	 * going to the driver WPA state machine for the 4-way handshake.
++	 */
++	if (pEntry && IS_ENTRY_APCLI(pEntry) &&
++		((pEntry->AuthMode == Ndis802_11AuthModeWPA2) ||
++		 (pEntry->AuthMode == Ndis802_11AuthModeWPA)) &&
++		(*(pRxBlk->pData + 9) == EAPPacket))
++	{
++		to_daemon = TRUE;
++		to_mlme = FALSE;
++	}
++#endif /* APCLI_SUPPORT */
++
+ #ifdef CONFIG_AP_SUPPORT
+ 	if (IS_ENTRY_CLIENT(pEntry))
+ 	{
